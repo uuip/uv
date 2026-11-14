@@ -334,7 +334,7 @@ pub async fn download(
         match dist.as_ref() {
             Dist::Built(BuiltDist::Registry(built)) => {
                 let wheel = built.best_wheel();
-                let url = rewrite_registry_url(wheel.file.url.to_url()?, mirror_base.as_ref());
+                let url = rewrite_registry_url(wheel.file.location.to_url()?, mirror_base.as_ref());
                 let filename = sanitize_artifact_filename(wheel.file.filename.as_ref())?.to_owned();
                 let dst = output_dir.join(&filename);
                 // Prefer the per-file hashes published on the index; fall back to the
@@ -368,7 +368,8 @@ pub async fn download(
                 );
             }
             Dist::Source(SourceDist::Registry(source)) => {
-                let url = rewrite_registry_url(source.file.url.to_url()?, mirror_base.as_ref());
+                let url =
+                    rewrite_registry_url(source.file.location.to_url()?, mirror_base.as_ref());
                 let filename =
                     sanitize_artifact_filename(source.file.filename.as_ref())?.to_owned();
                 let dst = output_dir.join(&filename);
