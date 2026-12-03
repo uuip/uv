@@ -203,14 +203,8 @@ pub async fn download(
     .await
     {
         Ok(result) => result,
-        Err(LockError::LockMismatch(prev, cur, lock_source)) => {
-            writeln!(
-                printer.stderr(),
-                "{}",
-                LockError::LockMismatch(prev, cur, lock_source)
-                    .to_string()
-                    .bold()
-            )?;
+        Err(err @ LockError::LockMismatch { .. }) => {
+            writeln!(printer.stderr(), "{}", err.to_string().bold())?;
             return Ok(ExitStatus::Failure);
         }
         Err(err) => return Err(UvError::from(err).into()),
@@ -806,7 +800,7 @@ async fn align_indexes_with_lock(
 /// The original locations are retained separately for the artifact client. This only
 /// applies to CLI/environment-supplied simple-index URLs with a derivable mirror root,
 /// and only when the lock contains PyPI itself; project configuration and custom
-/// registry sources are never substituted.
+/// registry sources are never substituted. A proxied index keeps its canonical URL.
 fn realign_pypi_mirror_to_lock(locs: &mut IndexLocations, lock_urls: &[String]) {
     let Some(lock_form) = lock_urls.iter().find(|raw| {
         SafeUrl::parse(raw).is_ok_and(|url| {
@@ -824,6 +818,7 @@ fn realign_pypi_mirror_to_lock(locs: &mut IndexLocations, lock_urls: &[String]) 
         || index.origin != Some(Origin::Cli)
         || is_pypi_default(&index.url)
         || index.url.root().is_none()
+        || locs.proxy_route_for(&index.url).is_some()
     {
         return;
     }
@@ -837,9 +832,15 @@ fn realign_pypi_mirror_to_lock(locs: &mut IndexLocations, lock_urls: &[String]) 
         IndexUrl::Path(_) => return,
     }
 
-    let flat = locs.flat_indexes().cloned().collect::<Vec<_>>();
-    let no_index = locs.no_index();
-    *locs = IndexLocations::new(modified, flat, no_index);
+    // Keep the configured locations if the optional rewrite conflicts with a proxy.
+    if let Ok(updated) = IndexLocations::new(
+        modified,
+        locs.proxy_declarations().to_vec(),
+        locs.flat_indexes().cloned().collect(),
+        locs.no_index(),
+    ) {
+        *locs = updated;
+    }
 }
 
 /// Pure core of [`align_indexes_with_lock`] — kept separate so it can be
@@ -878,9 +879,14 @@ fn realign_index_trailing_slash(locs: &mut IndexLocations, lock_urls: &[String])
         return;
     }
 
-    let flat = locs.flat_indexes().cloned().collect::<Vec<_>>();
-    let no_index = locs.no_index();
-    *locs = IndexLocations::new(modified, flat, no_index);
+    if let Ok(updated) = IndexLocations::new(
+        modified,
+        locs.proxy_declarations().to_vec(),
+        locs.flat_indexes().cloned().collect(),
+        locs.no_index(),
+    ) {
+        *locs = updated;
+    }
 }
 
 /// Hard-link or copy a local path artifact into the output directory.
@@ -930,8 +936,10 @@ mod tests {
         is_pypi_default, realign_index_trailing_slash, realign_pypi_mirror_to_lock,
         rewrite_registry_url, sanitize_artifact_filename,
     };
-    use uv_distribution_types::{Index, IndexLocations, IndexUrl, Origin};
+    use anyhow::Result;
+    use uv_distribution_types::{Index, IndexLocations, IndexUrl, Origin, ProxyIndex};
     use uv_redacted::SafeUrl;
+    use uv_redacted::policy::Stripped;
 
     fn url(s: &str) -> SafeUrl {
         SafeUrl::parse(s).unwrap()
@@ -1041,7 +1049,8 @@ mod tests {
     fn locs_with_index(s: &str) -> IndexLocations {
         let mut index = Index::from_index_url(IndexUrl::parse(s, None).unwrap());
         index.origin = Some(Origin::Cli);
-        IndexLocations::new(vec![index], Vec::new(), false)
+        IndexLocations::new(vec![index], Vec::new(), Vec::new(), false)
+            .expect("valid test index locations")
     }
 
     fn cli_url_str(locs: &IndexLocations) -> String {
@@ -1072,6 +1081,25 @@ mod tests {
             cli_url_str(&locs),
             "https://mirrors.ustc.edu.cn/pypi/simple"
         );
+    }
+
+    #[test]
+    fn realign_trailing_slash_keeps_proxy_route() -> Result<()> {
+        let index = Index::from_index_url(IndexUrl::parse("https://pypi.org/simple", None)?);
+        let proxy_url = IndexUrl::parse("https://proxy.example.com/simple/", None)?;
+        let proxy = ProxyIndex::new(
+            proxy_url.clone(),
+            "https://pypi.org/simple".parse()?,
+            SafeUrl::parse("https://proxy.example.com/files/")?.with_policy(Stripped),
+        );
+        let mut locs = IndexLocations::new(vec![index], vec![proxy], Vec::new(), false)?;
+        let lock_url = IndexUrl::parse("https://pypi.org/simple/", None)?;
+
+        realign_index_trailing_slash(&mut locs, &[lock_url.url().to_string()]);
+
+        assert_eq!(cli_url_str(&locs), "https://pypi.org/simple/");
+        assert_eq!(locs.effective_url(&lock_url), &proxy_url);
+        Ok(())
     }
 
     #[test]
@@ -1128,6 +1156,29 @@ mod tests {
     }
 
     #[test]
+    fn realign_pypi_mirror_keeps_proxied_default_index() -> Result<()> {
+        let index_url = IndexUrl::parse("https://packages.example.com/simple/", None)?;
+        let mut index = Index::from_index_url(index_url.clone());
+        index.origin = Some(Origin::Cli);
+        index.name = Some("upstream".parse()?);
+        index.artifact_base_url =
+            Some(SafeUrl::parse("https://packages.example.com/files/")?.with_policy(Stripped));
+        let proxy_url = IndexUrl::parse("https://proxy.example.com/simple/", None)?;
+        let proxy = ProxyIndex::new(
+            proxy_url.clone(),
+            "upstream".parse()?,
+            SafeUrl::parse("https://proxy.example.com/files/")?.with_policy(Stripped),
+        );
+        let mut locs = IndexLocations::new(vec![index], vec![proxy], Vec::new(), false)?;
+
+        realign_pypi_mirror_to_lock(&mut locs, &["https://pypi.org/simple/".to_string()]);
+
+        assert_eq!(cli_url_str(&locs), "https://packages.example.com/simple/");
+        assert_eq!(locs.effective_url(&index_url), &proxy_url);
+        Ok(())
+    }
+
+    #[test]
     fn realign_pypi_mirror_does_not_replace_custom_lock_source() {
         let mut locs = locs_with_index("https://mirrors.ustc.edu.cn/pypi/simple/");
         let before = cli_url_str(&locs);
@@ -1141,7 +1192,8 @@ mod tests {
         let mut locs = locs_with_index("https://mirrors.ustc.edu.cn/pypi/simple/");
         let mut project_index = locs.simple_indexes().next().unwrap().clone();
         project_index.origin = Some(Origin::Project);
-        locs = IndexLocations::new(vec![project_index], Vec::new(), false);
+        locs = IndexLocations::new(vec![project_index], Vec::new(), Vec::new(), false)
+            .expect("valid test index locations");
         let before = cli_url_str(&locs);
         let lock_urls = vec!["https://pypi.org/simple".to_string()];
         realign_pypi_mirror_to_lock(&mut locs, &lock_urls);
