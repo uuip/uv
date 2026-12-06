@@ -1,6 +1,9 @@
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::iter::once;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -24,6 +27,7 @@ use uv_distribution_types::{
     SourceDist,
 };
 use uv_extract::hash::{HashReader, Hasher};
+use uv_fs::is_same_file_allow_missing;
 use uv_lock::Lock;
 use uv_normalize::{DefaultExtras, PackageName};
 use uv_platform_tags::Arch;
@@ -367,41 +371,10 @@ pub async fn download(
     let client = Arc::new(client);
 
     let artifacts = prepare_artifacts(&resolution, &output_dir, selected_project)?;
-    let filenames: FxHashSet<_> = artifacts
-        .iter()
-        .map(|artifact| &artifact.filename)
-        .collect();
 
     // Ensure the output directory exists.
     fs_err::create_dir_all(&output_dir)?;
-
-    // Resolve case-equivalent names using the destination filesystem's rules.
-    let mut folded_filenames = FxHashMap::default();
-    for filename in &filenames {
-        let Some(previous) = folded_filenames.insert(filename.to_lowercase(), filename) else {
-            continue;
-        };
-        let left = output_dir.join(previous);
-        let right = output_dir.join(filename);
-        let collision = if left.is_file() && right.is_file() {
-            let names = fs_err::read_dir(&output_dir)?
-                .map(|entry| entry.map(|entry| entry.file_name()))
-                .collect::<std::io::Result<Vec<_>>>()?;
-            !names
-                .iter()
-                .any(|name| name.to_str() == Some(previous.as_str()))
-                || !names
-                    .iter()
-                    .any(|name| name.to_str() == Some(filename.as_str()))
-        } else {
-            let probe = tempfile::tempdir_in(&output_dir)?;
-            fs_err::write(probe.path().join(previous), [])?;
-            probe.path().join(filename).try_exists()?
-        };
-        if collision {
-            bail!("selected artifact filenames collide on the destination filesystem");
-        }
-    }
+    validate_artifact_filenames(&artifacts, &output_dir)?;
 
     // Walk the resolution and spawn per-artifact download tasks onto a JoinSet.
     //     Downloads run in parallel, gated by `concurrency.downloads_semaphore` to mirror
@@ -415,13 +388,15 @@ pub async fn download(
 
     for artifact in artifacts {
         match &artifact.source {
-            ArtifactSource::Path(path) => {
-                let outcome =
-                    if let Some(outcome) = existing_download_outcome(&artifact.destination)? {
-                        outcome
-                    } else {
-                        copy_or_link(path, &artifact.destination)?
-                    };
+            ArtifactSource::Path { path, url } => {
+                let outcome = if let Some(outcome) =
+                    existing_download_outcome(&artifact.destination)?
+                {
+                    outcome
+                } else {
+                    materialize_local_artifact(path, url, &artifact.destination, &artifact.hashes)
+                        .await?
+                };
                 report.record(outcome);
             }
             ArtifactSource::Registry { .. } | ArtifactSource::Url(_) => {
@@ -472,13 +447,102 @@ struct DownloadArtifact {
     hashes: Vec<HashDigest>,
 }
 
+fn validate_artifact_filenames(artifacts: &[DownloadArtifact], output_dir: &Path) -> Result<()> {
+    if artifacts.len() < 2 {
+        return Ok(());
+    }
+
+    let candidates: Vec<_> = if artifacts
+        .iter()
+        .any(|artifact| !artifact.filename.is_ascii())
+    {
+        // Unicode names can alias ASCII names and the equivalence depends on the filesystem.
+        artifacts.iter().collect()
+    } else {
+        let mut folded = FxHashMap::<String, Vec<_>>::default();
+        for artifact in artifacts {
+            folded
+                .entry(artifact.filename.to_ascii_lowercase())
+                .or_default()
+                .push(artifact);
+        }
+        folded
+            .into_values()
+            .filter(|group| group.len() > 1)
+            .flatten()
+            .collect()
+    };
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let mut all_exist = true;
+    for artifact in &candidates {
+        if existing_download_outcome(&artifact.destination)?.is_none() {
+            all_exist = false;
+            break;
+        }
+    }
+
+    if all_exist {
+        // Exact directory entries are distinct even when they are hardlinks to the same file.
+        let names = fs_err::read_dir(output_dir)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<FxHashSet<_>>>()?;
+        if candidates
+            .iter()
+            .all(|artifact| names.contains(OsStr::new(&artifact.filename)))
+        {
+            return Ok(());
+        }
+        let paths = candidates
+            .iter()
+            .map(|artifact| fs_err::canonicalize(&artifact.destination))
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut seen = FxHashSet::default();
+        for path in &paths {
+            // Linux realpath can preserve the spelling of aliases on case-insensitive mounts.
+            if !seen.insert(path)
+                || (!path.file_name().is_some_and(|name| names.contains(name))
+                    && paths.iter().any(|other| {
+                        other != path && is_same_file_allow_missing(path, other) == Some(true)
+                    }))
+            {
+                bail!("selected artifact filenames collide on the destination filesystem");
+            }
+        }
+    } else {
+        let probe = tempfile::tempdir_in(output_dir)?;
+        for artifact in candidates {
+            match fs_err::File::create_new(probe.path().join(&artifact.filename)) {
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    bail!("selected artifact filenames collide on the destination filesystem");
+                }
+                Err(err) => {
+                    return Err(artifact_destination_error(
+                        "probe",
+                        &artifact.destination,
+                        &err,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
 enum ArtifactSource {
     Registry {
         index: IndexUrl,
         location: CanonicalFileLocation,
     },
     Url(SafeUrl),
-    Path(PathBuf),
+    Path {
+        path: PathBuf,
+        url: SafeUrl,
+    },
 }
 
 fn prepare_artifacts(
@@ -486,8 +550,9 @@ fn prepare_artifacts(
     output_dir: &Path,
     selected_project: Option<&PackageName>,
 ) -> Result<Vec<DownloadArtifact>> {
-    let mut filenames = FxHashMap::default();
-    let mut artifacts = Vec::new();
+    let mut filenames = FxHashMap::<String, usize>::default();
+    let mut artifacts = Vec::<DownloadArtifact>::new();
+    let mut duplicates = FxHashMap::<usize, Vec<_>>::default();
     for (resolved, locked_hashes) in resolution.hashes() {
         let ResolvedDist::Installable { dist, .. } = resolved else {
             continue;
@@ -495,13 +560,27 @@ fn prepare_artifacts(
         let (filename, source, hashes) = match dist.as_ref() {
             Dist::Built(BuiltDist::Registry(built)) => {
                 let wheel = built.best_wheel();
+                // A Simple API download URL can have a different name from the wheel it serves.
+                let filename = wheel
+                    .file
+                    .location
+                    .to_url()
+                    .ok()
+                    .and_then(|url| {
+                        let filename = url.filename().ok()?;
+                        let candidate = filename.parse().ok()?;
+                        (wheel.filename == candidate
+                            && sanitize_artifact_filename(&filename).is_ok())
+                        .then(|| filename.into_owned())
+                    })
+                    .unwrap_or_else(|| wheel.file.filename.to_string());
                 let hashes = if wheel.file.hashes.is_empty() {
                     locked_hashes.to_vec()
                 } else {
                     wheel.file.hashes.to_vec()
                 };
                 (
-                    wheel.file.filename.to_string(),
+                    filename,
                     ArtifactSource::Registry {
                         index: wheel.index.clone(),
                         location: wheel.file.location.clone(),
@@ -542,7 +621,10 @@ fn prepare_artifacts(
             }
             Dist::Built(BuiltDist::Path(local)) => (
                 local.filename.to_string(),
-                ArtifactSource::Path(local.install_path.to_path_buf()),
+                ArtifactSource::Path {
+                    path: local.install_path.to_path_buf(),
+                    url: local.url.to_url(),
+                },
                 locked_hashes.to_vec(),
             ),
             Dist::Built(BuiltDist::GitPath(git)) => {
@@ -586,13 +668,11 @@ fn prepare_artifacts(
             }
         };
         let filename = sanitize_artifact_filename(&filename)?.to_owned();
-        if let Some(previous) = filenames.get(&filename) {
-            if !locked_hashes.is_empty() && previous == &locked_hashes {
-                continue;
-            }
-            bail!("multiple selected artifacts have the same output filename: `{filename}`");
+        if let Some(&index) = filenames.get(&filename) {
+            duplicates.entry(index).or_default().push((source, hashes));
+            continue;
         }
-        filenames.insert(filename.clone(), locked_hashes);
+        filenames.insert(filename.clone(), artifacts.len());
         artifacts.push(DownloadArtifact {
             destination: output_dir.join(&filename),
             filename,
@@ -600,7 +680,54 @@ fn prepare_artifacts(
             hashes,
         });
     }
+    for (index, artifact) in artifacts.iter_mut().enumerate() {
+        if let Some(group) = duplicates.remove(&index) {
+            merge_artifact_group(artifact, group)?;
+        }
+    }
     Ok(artifacts)
+}
+
+fn merge_artifact_group(
+    artifact: &mut DownloadArtifact,
+    mut pending: Vec<(ArtifactSource, Vec<HashDigest>)>,
+) -> Result<()> {
+    let mut matched_sources = Vec::new();
+
+    // A source can supply another digest that proves equivalence with a later entry.
+    while !pending.is_empty() {
+        let Some(index) = pending.iter().position(|(source, hashes)| {
+            once(&artifact.source)
+                .chain(matched_sources.iter())
+                .any(|known| known == source)
+                || hashes.iter().any(|hash| artifact.hashes.contains(hash))
+        }) else {
+            bail!(
+                "multiple selected artifacts have the same output filename: `{}`",
+                artifact.filename
+            );
+        };
+        let (source, hashes) = pending.remove(index);
+        matched_sources.push(source);
+        for hash in hashes {
+            match artifact
+                .hashes
+                .iter()
+                .find(|known| known.algorithm() == hash.algorithm())
+            {
+                Some(known) if known != &hash => {
+                    bail!(
+                        "conflicting {} hashes for selected artifact filename `{}`",
+                        hash.algorithm(),
+                        artifact.filename
+                    );
+                }
+                Some(_) => {}
+                None => artifact.hashes.push(hash),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Select dependencies using the shared workspace package selection rules.
@@ -645,6 +772,7 @@ fn with_implementation(
     let Some(implementation) = implementation else {
         return Ok(request);
     };
+    let pyodide = PythonDownloadRequest::default().with_implementation(ImplementationName::Pyodide);
     let request = request.unwrap_or_default();
     if explicit_python && let Some(mut normalized) = PythonDownloadRequest::from_request(&request) {
         // The short Pyodide spelling must retain its explicit implementation constraint.
@@ -668,6 +796,17 @@ fn with_implementation(
         PythonRequest::Implementation(_) => PythonRequest::Implementation(implementation),
         PythonRequest::ImplementationVersion(_, version) => {
             PythonRequest::ImplementationVersion(implementation, version)
+        }
+        PythonRequest::Key(request)
+            if !explicit_python
+                && implementation != ImplementationName::Pyodide
+                && request.platform() == pyodide.platform() =>
+        {
+            // A Pyodide key encodes the implementation in its platform.
+            match request.version {
+                Some(version) => PythonRequest::ImplementationVersion(implementation, version),
+                None => PythonRequest::Implementation(implementation),
+            }
         }
         PythonRequest::Key(request) => {
             let request = if implementation == ImplementationName::Pyodide {
@@ -780,36 +919,51 @@ fn spawn_download(
                 registry_artifact_url(&client, &index, &location)?
             }
             ArtifactSource::Url(url) => url,
-            ArtifactSource::Path(path) => return copy_or_link(&path, &dst),
+            ArtifactSource::Path { path, url } => {
+                return materialize_local_artifact(&path, &url, &dst, &expected).await;
+            }
         };
         if url.scheme() == "file" {
             let path = url
                 .to_file_path()
                 .map_err(|()| anyhow::anyhow!("invalid file path in artifact URL: {url}"))?;
-            if expected.is_empty() {
-                return copy_or_link(&path, &dst);
-            }
-            let partial = PartialFile::new(&dst);
-            let mut hashers: Vec<Hasher> = expected
-                .iter()
-                .map(|hash| Hasher::from(hash.algorithm()))
-                .collect();
-            let source = fs_err::tokio::File::open(&path).await?;
-            let mut reader = HashReader::new(source, &mut hashers);
-            let mut file = fs_err::tokio::File::create(partial.path()).await?;
-            tokio::io::copy(&mut reader, &mut file).await?;
-            file.flush().await?;
-            drop(file);
-            drop(reader);
-            verify_download_hashes(&url, &expected, hashers)?;
-            fs_err::rename(partial.path(), &dst)?;
-            return Ok(MaterializeOutcome::Written);
+            return materialize_local_artifact(&path, &url, &dst, &expected).await;
         }
         let progress_id = reporter.on_download_start();
         let outcome =
             download_to(&client, &reporter, progress_id, name, url, &dst, &expected).await?;
         Ok(outcome)
     });
+}
+
+/// Copy and verify locked local archives before publishing independent output files.
+async fn materialize_local_artifact(
+    path: &Path,
+    url: &SafeUrl,
+    dst: &Path,
+    expected: &[HashDigest],
+) -> Result<MaterializeOutcome> {
+    if expected.is_empty() {
+        return copy_or_link(path, url, dst);
+    }
+
+    let mut hashers: Vec<Hasher> = expected
+        .iter()
+        .map(|hash| Hasher::from(hash.algorithm()))
+        .collect();
+    let source = fs_err::tokio::File::open(path).await?;
+    let mut reader = HashReader::new(source, &mut hashers);
+    let (partial, file) = PartialFile::create(dst)?;
+    let mut file = fs_err::tokio::File::from_std(file);
+    let copied = tokio::io::copy(&mut reader, &mut file).await?;
+    file.flush().await?;
+    drop(file);
+    drop(reader);
+    verify_download_hashes(url, expected, hashers)?;
+    ensure_nonempty_artifact(url, copied)?;
+    fs_err::rename(partial.path(), dst)
+        .map_err(|err| artifact_destination_error("finalize", dst, &err))?;
+    Ok(MaterializeOutcome::Written)
 }
 
 /// RAII guard over a `.partial-<nonce>` file.
@@ -819,8 +973,11 @@ fn spawn_download(
 struct PartialFile(PathBuf);
 
 impl PartialFile {
-    fn new(dst: &Path) -> Self {
-        Self(dst.with_file_name(format!(".partial-{}", Uuid::new_v4().as_simple())))
+    fn create(dst: &Path) -> io::Result<(Self, fs_err::File)> {
+        let path = dst.with_file_name(format!(".partial-{}", Uuid::new_v4().as_simple()));
+        // Create the file and its cleanup guard without an intervening cancellation point.
+        let file = fs_err::File::create_new(&path)?;
+        Ok((Self(path), file))
     }
 
     fn path(&self) -> &Path {
@@ -855,10 +1012,13 @@ async fn download_to(
         url.clone(),
     );
     'download: loop {
-        let partial = PartialFile::new(dst);
-
         let response = retry_state
-            .send(client.uncached_client(&url).get(url.clone()))
+            .send(
+                client
+                    .uncached_client(&url)
+                    .get(url.clone())
+                    .header("accept-encoding", "identity"),
+            )
             .await
             .map_err(|err| anyhow::anyhow!("failed to fetch `{url}`: {err}"))?;
 
@@ -876,11 +1036,8 @@ async fn download_to(
             .map(|hash| Hasher::from(hash.algorithm()))
             .collect();
 
-        let mut file = fs_err::tokio::File::create(partial.path())
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!("failed to create `{}`: {err}", partial.path().display())
-            })?;
+        let (partial, file) = PartialFile::create(dst)?;
+        let mut file = fs_err::tokio::File::from_std(file);
 
         let mut downloaded = 0;
         let mut stream = response.bytes_stream();
@@ -917,11 +1074,9 @@ async fn download_to(
         // Verify hashes before renaming.
         verify_download_hashes(&url, expected_hashes, hashers)?;
 
-        if downloaded == 0 {
-            bail!("empty artifact from `{url}`");
-        }
+        ensure_nonempty_artifact(&url, downloaded)?;
         fs_err::rename(partial.path(), dst)
-            .map_err(|err| anyhow::anyhow!("failed to finalize `{}`: {err}", dst.display()))?;
+            .map_err(|err| artifact_destination_error("finalize", dst, &err))?;
 
         reporter.on_download_complete(progress_id);
 
@@ -949,6 +1104,13 @@ fn verify_download_hashes(
     Ok(())
 }
 
+fn ensure_nonempty_artifact(url: &SafeUrl, size: u64) -> Result<()> {
+    if size == 0 {
+        bail!("empty artifact from `{url}`");
+    }
+    Ok(())
+}
+
 /// Return an existing artifact outcome before creating any download progress.
 ///
 /// Only a regular file counts as already materialized. Directories, symlinks, or
@@ -960,31 +1122,42 @@ fn existing_download_outcome(dst: &Path) -> Result<Option<MaterializeOutcome>> {
             "refusing to overwrite non-file entry at `{}`",
             dst.display()
         ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(anyhow::anyhow!("failed to stat `{}`: {err}", dst.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(artifact_destination_error("stat", dst, &err)),
     }
 }
 
-/// Accept an artifact filename only if it is a single harmless path segment.
-///
-/// Direct URL sources derive their filename from the (percent-decoded) last path segment
-/// of the remote URL. That segment can in principle contain path separators or traversal
-/// markers if the URL is malicious or malformed; joining such a name onto `--output-dir`
-/// would let us write outside the requested directory.
+fn artifact_destination_error(operation: &str, dst: &Path, err: &io::Error) -> anyhow::Error {
+    if err.kind() == io::ErrorKind::InvalidFilename {
+        anyhow::anyhow!(
+            "artifact filename cannot be represented in the output directory: `{}`",
+            dst.display()
+        )
+    } else {
+        anyhow::anyhow!("failed to {operation} `{}`: {err}", dst.display())
+    }
+}
+
+/// Accept an artifact filename only if it can be joined as one unchanged path component.
 fn sanitize_artifact_filename(raw: &str) -> Result<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        bail!("refusing to materialize artifact with empty or traversal filename: `{raw}`");
-    }
-    if trimmed.contains('/') || trimmed.contains('\\') {
-        bail!("refusing to materialize artifact with path separator in filename: `{raw}`");
-    }
-    // NUL bytes are silently truncated by Windows and rejected by Unix `open(2)` with a
-    // less-than-obvious `EINVAL`. Catch them here with a clear message instead.
-    if trimmed.contains('\0') {
+    if raw.contains('\0') {
         bail!("refusing to materialize artifact with NUL byte in filename: `{raw}`");
     }
-    Ok(trimmed)
+    let mut components = Path::new(raw).components();
+    if raw.contains('\\')
+        || !matches!(components.next(), Some(Component::Normal(name)) if name == raw)
+        || components.next().is_some()
+    {
+        bail!(
+            "refusing to materialize artifact with filename that is not a single path component: `{raw}`"
+        );
+    }
+    if cfg!(windows) && (raw.starts_with(' ') || raw.ends_with([' ', '.'])) {
+        bail!(
+            "refusing to materialize artifact with filename that Windows would normalize: `{raw}`"
+        );
+    }
+    Ok(raw)
 }
 
 /// Hard-link or copy a local path artifact into the output directory.
@@ -993,24 +1166,27 @@ fn sanitize_artifact_filename(raw: &str) -> Result<&str> {
 /// `.partial-<uuid>` sibling and renames on success so an interrupted copy
 /// never leaves a half-written file at `dst`. Callers skip existing files and
 /// reject other destination entries before calling this function.
-fn copy_or_link(src: &Path, dst: &Path) -> Result<MaterializeOutcome> {
+fn copy_or_link(src: &Path, url: &SafeUrl, dst: &Path) -> Result<MaterializeOutcome> {
     let src = fs_err::canonicalize(src)?;
+    ensure_nonempty_artifact(url, fs_err::metadata(&src)?.len())?;
     if let Err(_link_err) = fs_err::hard_link(&src, dst) {
         warn!(
             "hard_link {} -> {} failed; copying instead",
             src.display(),
             dst.display()
         );
-        let partial = PartialFile::new(dst);
-        fs_err::copy(&src, partial.path()).map_err(|copy_err| {
+        let (partial, file) = PartialFile::create(dst)?;
+        drop(file);
+        let copied = fs_err::copy(&src, partial.path()).map_err(|copy_err| {
             anyhow::anyhow!(
                 "failed to copy `{}` to `{}`: {copy_err}",
                 src.display(),
                 partial.path().display(),
             )
         })?;
+        ensure_nonempty_artifact(url, copied)?;
         fs_err::rename(partial.path(), dst)
-            .map_err(|err| anyhow::anyhow!("failed to finalize `{}`: {err}", dst.display()))?;
+            .map_err(|err| artifact_destination_error("finalize", dst, &err))?;
     }
     Ok(MaterializeOutcome::Written)
 }
@@ -1075,6 +1251,71 @@ mod tests {
     }
 
     #[test]
+    fn pypy_overrides_implicit_pyodide_key() -> anyhow::Result<()> {
+        let key = PythonRequest::parse("cpython-3.11-emscripten-wasm32-musl");
+        let implementation = Some(ImplementationName::PyPy);
+        let expected = Some(PythonRequest::parse("pypy3.11"));
+
+        assert_eq!(
+            with_implementation(
+                Some(PythonRequest::parse("pyodide3.11")),
+                implementation,
+                false,
+            )?,
+            expected
+        );
+        assert!(with_implementation(Some(key.clone()), implementation, true).is_err());
+        assert_eq!(
+            with_implementation(Some(key), implementation, false)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cpython_overrides_implicit_pyodide_key() -> anyhow::Result<()> {
+        let key = PythonRequest::parse("cpython-3.13t-emscripten-wasm32-musl");
+        let implementation = Some(ImplementationName::CPython);
+        let expected = Some(PythonRequest::parse("cpython3.13t"));
+
+        assert_eq!(
+            with_implementation(
+                Some(PythonRequest::parse("pyodide3.13t")),
+                implementation,
+                false,
+            )?,
+            expected
+        );
+        assert_eq!(
+            with_implementation(Some(key.clone()), implementation, true)?,
+            Some(key.clone())
+        );
+        assert_eq!(
+            with_implementation(Some(key), implementation, false)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn implementation_preserves_implicit_non_pyodide_emscripten_key() -> anyhow::Result<()> {
+        let request = PythonRequest::parse("cpython-3.13-emscripten-wasm32-none");
+        let result = with_implementation(
+            Some(request.clone()),
+            Some(ImplementationName::CPython),
+            false,
+        )?;
+        let (PythonRequest::Key(expected), Some(PythonRequest::Key(actual))) = (request, result)
+        else {
+            anyhow::bail!("expected the Emscripten request to remain a key");
+        };
+        assert_eq!(actual.platform(), expected.platform());
+        assert_eq!(actual.implementation, expected.implementation);
+        assert_eq!(actual.version, expected.version);
+        Ok(())
+    }
+
+    #[test]
     fn pyodide_rejects_explicit_cpython_version_in_both_forms() {
         assert!(
             with_implementation(
@@ -1134,9 +1375,14 @@ mod tests {
             sanitize_artifact_filename("iniconfig-2.0.0-py3-none-any.whl").unwrap(),
             "iniconfig-2.0.0-py3-none-any.whl",
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn sanitize_preserves_whitespace() {
         assert_eq!(
             sanitize_artifact_filename("  foo-1.0.tar.gz  ").unwrap(),
-            "foo-1.0.tar.gz",
+            "  foo-1.0.tar.gz  ",
         );
     }
 
@@ -1145,14 +1391,30 @@ mod tests {
         assert!(sanitize_artifact_filename("../secret.whl").is_err());
         assert!(sanitize_artifact_filename("dir/inner.whl").is_err());
         assert!(sanitize_artifact_filename("dir\\inner.whl").is_err());
+        assert!(sanitize_artifact_filename("file.whl/").is_err());
+        assert!(sanitize_artifact_filename("file.whl/.").is_err());
+        assert!(sanitize_artifact_filename("/file.whl").is_err());
     }
 
     #[test]
     fn sanitize_rejects_empty_and_dot_filenames() {
         assert!(sanitize_artifact_filename("").is_err());
-        assert!(sanitize_artifact_filename("   ").is_err());
         assert!(sanitize_artifact_filename(".").is_err());
         assert!(sanitize_artifact_filename("..").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_rejects_windows_drive_prefix() {
+        assert!(sanitize_artifact_filename("C:file.whl").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_rejects_names_windows_would_normalize() {
+        assert!(sanitize_artifact_filename(" foo-1.0.tar.gz").is_err());
+        assert!(sanitize_artifact_filename("foo-1.0.tar.gz ").is_err());
+        assert!(sanitize_artifact_filename("foo-1.0.tar.gz.").is_err());
     }
 
     #[test]

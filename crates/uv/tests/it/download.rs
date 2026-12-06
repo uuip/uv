@@ -183,6 +183,99 @@ async fn download_case_distinct_source_filenames() -> Result<()> {
     Ok(())
 }
 
+/// Unicode-equivalent names collide only on filesystems that treat them as aliases.
+#[test]
+fn download_unicode_equivalent_source_filenames() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.13"]);
+    let first_name = "é.tar.gz";
+    let second_name = "e\u{0301}.tar.gz";
+    let archive = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0.tar.gz"),
+    )?;
+    let first = context.temp_dir.child("first").child(first_name);
+    let second = context.temp_dir.child("second").child(second_name);
+    first.write_binary(&archive)?;
+    second.write_binary(&archive)?;
+    let normalization_insensitive = context.temp_dir.child("first").child(second_name).exists();
+    let first_url = SafeUrl::from_file_path(first.path())
+        .map_err(|()| anyhow::anyhow!("invalid fixture path"))?;
+    let second_url = SafeUrl::from_file_path(second.path())
+        .map_err(|()| anyhow::anyhow!("invalid fixture path"))?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = []
+    "#,
+    )?;
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.13"
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "first" }}, {{ name = "second" }}]
+        [[package]]
+        name = "first"
+        version = "0.1.0"
+        source = {{ url = "{first_url}" }}
+        [[package]]
+        name = "second"
+        version = "0.1.0"
+        source = {{ url = "{second_url}" }}
+    "#})?;
+    let before = context.read_bytes("uv.lock");
+    if normalization_insensitive {
+        uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline").arg("-o").arg("pkgs"), @r"
+        exit_code: 2 (failure)
+        ----- stderr -----
+        Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+        error: selected artifact filenames collide on the destination filesystem
+        ");
+        assert_eq!(
+            fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+            0
+        );
+        let output = context.temp_dir.child("pkgs").child(first_name);
+        output.write_binary(&archive)?;
+        uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline").arg("-o").arg("pkgs"), @r"
+        exit_code: 2 (failure)
+        ----- stderr -----
+        Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+        error: selected artifact filenames collide on the destination filesystem
+        ");
+        assert_eq!(fs_err::read(output.path())?, archive);
+        assert_eq!(
+            fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+            1
+        );
+    } else {
+        uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline").arg("-o").arg("pkgs"), @r"
+        exit_code: 0 (success)
+        ----- stderr -----
+        Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+        Downloaded 2 artifacts (0 already existed) to pkgs
+        ");
+        assert_eq!(context.read_bytes(format!("pkgs/{first_name}")), archive);
+        assert_eq!(context.read_bytes(format!("pkgs/{second_name}")), archive);
+        assert_eq!(
+            fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+            2
+        );
+    }
+    assert_eq!(context.read_bytes("uv.lock"), before);
+    Ok(())
+}
+
 /// A successful HTTP status must not publish an incomplete unhashed locked wheel.
 #[tokio::test]
 async fn download_proxy_rejects_no_content_without_hash() -> Result<()> {
@@ -430,6 +523,15 @@ async fn download_proxy_registry_size_is_advisory() -> Result<()> {
             .await
             .is_some_and(|requests| requests.is_empty())
     );
+    let requests = proxy
+        .received_requests()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("proxy did not record requests"))?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers[http::header::ACCEPT_ENCODING],
+        "identity"
+    );
     Ok(())
 }
 
@@ -496,6 +598,277 @@ async fn download_shared_source_archive() -> Result<()> {
         1
     );
     assert_eq!(context.read_bytes("uv.lock"), before);
+    Ok(())
+}
+
+/// Two subdirectories still share an artifact when the frozen lock has no hashes.
+#[tokio::test]
+async fn download_shared_source_archive_without_hash() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.13"]);
+    let server = MockServer::start().await;
+    let archive = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0.tar.gz"),
+    )?;
+    let url = format!("{}/bundle.tar.gz", server.uri());
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = []
+    "#,
+    )?;
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.13"
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "first" }}, {{ name = "second" }}]
+        [[package]]
+        name = "first"
+        version = "0.1.0"
+        source = {{ url = "{url}", subdirectory = "first" }}
+        [[package]]
+        name = "second"
+        version = "0.1.0"
+        source = {{ url = "{url}", subdirectory = "second" }}
+    "#})?;
+    let before = context.read_bytes("uv.lock");
+    Mock::given(method("GET"))
+        .and(path("/bundle.tar.gz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Downloaded 1 artifact (0 already existed) to pkgs
+    ");
+    assert_eq!(context.read_bytes("pkgs/bundle.tar.gz"), archive);
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        1
+    );
+    assert_eq!(context.read_bytes("uv.lock"), before);
+    Ok(())
+}
+
+/// A later source can match one of several digests, but two digests for the same
+/// algorithm must agree even if the wheelhouse already contains the archive.
+#[test]
+fn download_shared_archive_validates_merged_hashes() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.13"]);
+    let archive = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0.tar.gz"),
+    )?;
+    let first = context.temp_dir.child("first/bundle.tar.gz");
+    let second = context.temp_dir.child("second/bundle.tar.gz");
+    first.write_binary(&archive)?;
+    second.write_binary(&archive)?;
+    let first_url = SafeUrl::from_file_path(first.path())
+        .map_err(|()| anyhow::anyhow!("invalid fixture path"))?;
+    let second_url = SafeUrl::from_file_path(second.path())
+        .map_err(|()| anyhow::anyhow!("invalid fixture path"))?;
+    let sha256 = hex::encode(Sha256::digest(&archive));
+    let sha512 = hex::encode(sha2::Sha512::digest(&archive));
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = []
+    "#,
+    )?;
+    let lock = formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.13"
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "alpha" }}, {{ name = "beta" }}, {{ name = "gamma" }}]
+        [[package]]
+        name = "alpha"
+        version = "0.1.0"
+        source = {{ url = "{first_url}", subdirectory = "alpha" }}
+        sdist = {{ hash = "sha256:{sha256}" }}
+        [[package]]
+        name = "beta"
+        version = "0.1.0"
+        source = {{ url = "{first_url}", subdirectory = "beta" }}
+        sdist = {{ hash = "sha512:{sha512}" }}
+        [[package]]
+        name = "gamma"
+        version = "0.1.0"
+        source = {{ url = "{second_url}" }}
+        sdist = {{ hash = "sha256:{sha256}" }}
+    "#};
+    let lockfile = context.temp_dir.child("uv.lock");
+    lockfile.write_str(&lock)?;
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline").arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Downloaded 1 artifact (0 already existed) to pkgs
+    ");
+    assert_eq!(context.read_bytes("pkgs/bundle.tar.gz"), archive);
+    assert_eq!(context.read("uv.lock"), lock);
+
+    let different = hex::encode(Sha256::digest(b"different archive contents"));
+    let lock = lock.replace(&format!("sha512:{sha512}"), &format!("sha256:{different}"));
+    lockfile.write_str(&lock)?;
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline").arg("-o").arg("pkgs"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    error: conflicting sha256 hashes for selected artifact filename `bundle.tar.gz`
+    ");
+    assert_eq!(context.read_bytes("pkgs/bundle.tar.gz"), archive);
+    assert_eq!(context.read("uv.lock"), lock);
+    Ok(())
+}
+
+/// A registry wheel keeps the published basename from the lockfile.
+#[test]
+fn download_preserves_registry_wheel_basename() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/ok-1.0.0-py3-none-any.whl"),
+    )?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let filename = "OK-1.0.0-py3-none-any.whl";
+    let source = context.temp_dir.child("files").child(filename);
+    source.write_binary(&wheel)?;
+    let url = SafeUrl::from_file_path(source.path())
+        .map_err(|()| anyhow::anyhow!("invalid fixture path"))?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok"]
+    "#,
+    )?;
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "ok" }}]
+        [[package]]
+        name = "ok"
+        version = "1.0.0"
+        source = {{ registry = "https://pypi.org/simple" }}
+        wheels = [{{ url = "{url}", hash = "sha256:{hash}" }}]
+    "#})?;
+    let before = context.read_bytes("uv.lock");
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline").arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Downloaded 1 artifact (0 already existed) to pkgs
+    ");
+    let entries = fs_err::read_dir(context.temp_dir.child("pkgs").path())?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].file_name(), filename);
+    assert_eq!(fs_err::read(entries[0].path())?, wheel);
+    assert_eq!(context.read_bytes("uv.lock"), before);
+    Ok(())
+}
+
+/// A Simple API filename identifies the wheel even if its download URL has no filename.
+#[tokio::test]
+async fn download_uses_registry_filename_for_opaque_url() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let server = MockServer::start().await;
+    let filename = "ok-1.0.0-py3-none-any.whl";
+    let wheel = fs_err::read(context.workspace_root.join("test/links").join(filename))?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok==1.0.0"]
+    "#,
+    )?;
+    let response = json!({
+        "meta": { "api-version": "1.1" },
+        "name": "ok",
+        "files": [{
+            "filename": filename,
+            "url": "../../files/opaque",
+            "hashes": { "sha256": hash },
+            "core-metadata": true,
+            "upload-time": "2024-03-24T00:00:00Z"
+        }]
+    });
+    Mock::given(method("GET"))
+        .and(path("/simple/ok/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(response.to_string(), "application/vnd.pypi.simple.v1+json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/opaque.metadata"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("Metadata-Version: 2.3\nName: ok\nVersion: 1.0.0\n"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/opaque"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.download()
+        .arg("--default-index").arg(format!("{}/simple/", server.uri()))
+        .arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 2 packages in [TIME]
+    Downloaded 1 artifact (0 already existed) to pkgs
+    ");
+    assert_eq!(context.read_bytes(format!("pkgs/{filename}")), wheel);
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        1
+    );
     Ok(())
 }
 
@@ -631,6 +1004,64 @@ fn download_local_registry_checks_locked_hashes() -> Result<()> {
     Downloaded 1 artifact (0 already existed) to pkgs
     ");
     assert_eq!(context.read_bytes("pkgs/ok-1.0.0-py3-none-any.whl"), wheel);
+    assert_eq!(context.read_bytes("uv.lock"), before);
+    Ok(())
+}
+
+/// An empty local registry wheel is rejected even when the frozen lock has no hash.
+#[test]
+fn download_rejects_empty_local_registry_wheel() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let source = context.temp_dir.child("files/ok-1.0.0-py3-none-any.whl");
+    source.write_binary(b"")?;
+    let url = SafeUrl::from_file_path(source.path())
+        .map_err(|()| anyhow::anyhow!("invalid fixture path"))?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok"]
+    "#,
+    )?;
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "ok" }}]
+        [[package]]
+        name = "ok"
+        version = "1.0.0"
+        source = {{ registry = "https://pypi.org/simple" }}
+        wheels = [{{ url = "{url}" }}]
+    "#})?;
+    let before = context.read_bytes("uv.lock");
+    let mut filters = vec![(escape(url.as_str()), "[WHEEL-URL]".to_owned())];
+    filters.extend(
+        context
+            .filters()
+            .into_iter()
+            .map(|(pattern, replacement)| (pattern.to_owned(), replacement.to_owned())),
+    );
+
+    uv_snapshot!(filters, context.download().arg("--frozen").arg("--offline").arg("-o").arg("pkgs"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: empty artifact from `[WHEEL-URL]`
+    ");
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        0
+    );
     assert_eq!(context.read_bytes("uv.lock"), before);
     Ok(())
 }
@@ -1008,7 +1439,59 @@ fn download_local_path_artifact_destination() -> Result<()> {
     Ok(())
 }
 
-/// A truncated body must restart the raw download with fresh hash and progress state.
+/// Frozen path wheels must match the hash written when the project was locked.
+#[test]
+fn download_local_path_checks_locked_hashes() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/ok-1.0.0-py3-none-any.whl"),
+    )?;
+    let source = context.temp_dir.child("ok-1.0.0-py3-none-any.whl");
+    source.write_binary(&wheel)?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok"]
+
+        [tool.uv.sources]
+        ok = { path = "ok-1.0.0-py3-none-any.whl" }
+    "#,
+    )?;
+    context.lock().arg("--offline").assert().success();
+    let before = context.read_bytes("uv.lock");
+    let url = SafeUrl::from_file_path(source.path())
+        .map_err(|()| anyhow::anyhow!("invalid fixture path"))?;
+    let mut filters = vec![(escape(url.as_str()), "[WHEEL-URL]".to_owned())];
+    filters.extend(
+        context
+            .filters()
+            .into_iter()
+            .map(|(pattern, replacement)| (pattern.to_owned(), replacement.to_owned())),
+    );
+    source.write_binary(b"tampered")?;
+
+    uv_snapshot!(filters, context.download().arg("--frozen").arg("--offline").arg("-o").arg("pkgs"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: hash mismatch for `[WHEEL-URL]`:
+      expected sha256: 79f0b33e6ce1e09eaa1784c8eee275dfe84d215d9c65c652f07c18e85fdaac5f
+      actual   sha256: d121be3103007b41edf96f8262925f8c7d61894afe9a041843b631f69445bc57
+    ");
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        0
+    );
+    assert_eq!(context.read_bytes("uv.lock"), before);
+    Ok(())
+}
+
+/// A truncated body must restart the raw download with a fresh file and hash state.
 #[test]
 fn download_retries_truncated_body() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"]).with_fast_http_retry();
@@ -2238,12 +2721,7 @@ async fn download_direct_url_wheel_hash_matches_lockfile() -> Result<()> {
 
 #[test]
 fn download_trusts_existing_wheel_without_rehashing() -> Result<()> {
-    // The atomic partial→rename pattern in `download_to` and `copy_or_link` guarantees that
-    // a regular file at `dst` is whole and already passed hash verification on its first
-    // download — re-hashing on every rerun is pure I/O cost for no information gain. This
-    // test documents that decision: a tampered file is *not* re-validated and is left
-    // untouched. Users who need to detect drift in an existing `--output-dir` should
-    // either delete the file to force re-download or use a dedicated checker.
+    // A rerun trusts a regular file already in the output directory, even if it was modified.
     let context = uv_test::test_context_with_versions!(&["3.12"]);
     context.temp_dir.child("pyproject.toml").write_str(
         r#"

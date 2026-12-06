@@ -1,9 +1,9 @@
 # Downloading dependencies into a wheelhouse
 
 `uv download` resolves a project's `uv.lock` for a target platform and writes the selected wheel or
-sdist for each dependency into an output directory, **without** creating a virtual
-environment or installing anything. Use it to pre-populate an offline wheelhouse, build a container
-image in multiple layers, or hand off a frozen artifact set to another environment.
+sdist for each dependency into an output directory, **without** creating a project virtual
+environment or installing the downloaded artifacts. Use it to pre-populate an offline wheelhouse,
+build a container image in multiple layers, or hand off a frozen artifact set to another environment.
 
 ## Quickstart
 
@@ -62,15 +62,17 @@ Use `--package <name>` for specific workspace members, or `--all-packages` for t
 workspace. A non-project workspace root uses the upstream workspace selection rules.
 
 Standard dependency options include `--extra`, `--all-extras`, `--group`, `--only-group`,
-`--no-default-groups`, and `--no-dev`. The selected member's default groups and Python requirements
-apply to its download when the lockfile records this metadata (revision 5 or later).
-With an older lockfile, run from the member directory or explicitly select its dependency groups.
-The available manifests provide group-specific Python requirements missing from older lockfiles.
+`--no-default-groups`, and `--no-dev`. With `--frozen` and exactly one `--package` selection, uv uses
+the member's default groups and Python requirements recorded in a revision 5 or later lockfile.
+For other selections with manifests present, uv reads default groups from the project or workspace
+manifest, as in `uv sync`. With an older lockfile, run from the member directory or explicitly
+select its dependency groups. The available manifests provide group-specific Python requirements
+missing from older locks.
 
-`--frozen` also supports the upstream frozen lockfile discovery flow when manifests are absent,
-using the default groups and member paths recorded in a compatible lockfile. With a workspace
-manifest, uv can read dependency credentials from the member manifests. When uv uses only the
-lockfile, supply credentials separately for any private sources.
+When manifests are absent, `--frozen` uses the default groups, Python requirements, and member
+paths recorded in a compatible lockfile. With a workspace manifest, uv can read dependency
+credentials from the member manifests. When uv uses only the lockfile, supply credentials separately
+for any private sources.
 
 Use `--locked` to check that the project and lockfile agree. Ordinary downloads resolve and update
 the lockfile when necessary. `--upgrade` and `--upgrade-package` include their upstream cache
@@ -78,15 +80,17 @@ refresh behavior.
 
 ## Interaction with Python interpreters
 
-`uv download` uses an interpreter only to compute markers and tags — no venv is created. If you pass
-`--python 3.14` and the host does not have 3.14 installed, uv will fetch a managed Python build
-automatically (same mechanism as `uv sync --python 3.14`). Pass `--no-python-downloads` to disable
-that and require a local interpreter.
+`uv download` uses the selected interpreter to compute markers and tags. Lockfile resolution can
+also use it in an isolated build environment to prepare package metadata. If you pass
+`--python 3.14` and the host does not have 3.14 installed, uv can fetch a managed Python build
+automatically, as with `uv sync --python 3.14`. Pass `--no-python-downloads` to require a local
+interpreter.
 
 ## Output layout
 
-Wheels and sdists land directly under `--output-dir`, using the original
-distribution filename as published on the index. Dependencies sharing one locked archive produce
+Wheels and sdists land directly under `--output-dir`. For a registry wheel, uv uses the download
+URL's basename if it is a valid filename for the selected wheel, or the filename recorded in the
+lockfile if the URL has no usable filename. Dependencies sharing one locked archive produce
 one artifact. The summary counts artifact files. Re-running against the same directory skips files
 that already exist:
 
@@ -101,21 +105,19 @@ Downloaded 0 artifacts (25 already existed) to pkgs
 
 Dependencies that cannot be materialized into a portable artifact are omitted from the wheelhouse:
 
-- The current project and virtual workspace roots — silently omitted (they would need to be built).
-- Other workspace members — skipped with a warning.
-- Local `path` sources — skipped with a warning (buildable but not a stable binary artifact).
-- `editable = true` dependencies — skipped with a warning.
+- The current project (or the member selected by a single `--package`) and virtual workspace
+  members are skipped silently.
+- Other local directories, including editable dependencies, are skipped with a warning.
+- Local `path` source archives are skipped with a warning.
 - `git` sources — skipped with a warning.
 
 The download summary counts materialized artifacts. Resolution counts packages, including skipped
 projects and dependencies sharing one archive, so these totals can differ.
 
-The remaining resolved distributions are downloaded as `.whl` or `.tar.gz` files directly from the
-index, without any extraction or re-archiving. Registry and direct-URL artifacts are streamed
-byte-for-byte from the upstream URL and, when `uv.lock` records hashes for them, their SHA-256 is
-verified on the way in. That means the output matches what was published on the index, so downstream
-tools such as `pip install --require-hashes` will accept it. Local `path` wheels are copied or
-hard-linked from disk; their bytes are whatever you point the dependency at.
+Registry and direct-URL wheels and source archives retain their original format and bytes. When
+`uv.lock` records a digest, uv verifies it before saving a new artifact. Local `path` wheels are
+copied and verified when the lockfile records a hash. Without a recorded hash, uv copies or
+hard-links the file from disk.
 
 ## Downloading through a proxy index
 
