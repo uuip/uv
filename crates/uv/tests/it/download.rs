@@ -1,10 +1,139 @@
 use anyhow::Result;
 use assert_cmd::prelude::*;
 use assert_fs::prelude::*;
+use indoc::formatdoc;
+use regex::escape;
+use serde_json::json;
 use sha2::{Digest, Sha256};
+use wiremock::matchers::{basic_auth, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use uv_static::EnvVars;
 use uv_test::uv_snapshot;
+
+/// Switching proxies must download the locked wheel even when neither proxy serves a listing.
+#[tokio::test]
+async fn download_proxy_switch_preserves_locked_wheel() -> Result<()> {
+    let origin = MockServer::start().await;
+    let first = MockServer::start().await;
+    let second = MockServer::start().await;
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_HTTP_RETRIES, "0");
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0-py3-none-any.whl"),
+    )?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["basic-package==0.1.0"]
+
+        [[tool.uv.index]]
+        name = "upstream"
+        url = "{origin}/simple/"
+        artifact-base-url = "{origin}/packages/"
+        default = true
+    "#, origin = origin.uri()})?;
+    context.temp_dir.child("uv.lock").write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "basic-package"
+        version = "0.1.0"
+        source = {{ registry = "{origin}/simple/" }}
+        wheels = [{{ url = "{origin}/packages/basic_package-0.1.0-py3-none-any.whl", hash = "sha256:{hash}" }}]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "basic-package" }}]
+
+        [package.metadata]
+        requires-dist = [{{ name = "basic-package", specifier = "==0.1.0" }}]
+    "#, origin = origin.uri()})?;
+    let lock_before = context.read_bytes("uv.lock");
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl"))
+        .and(basic_auth("user", "secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel.clone()))
+        .expect(1)
+        .mount(&first)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel.clone()))
+        .expect(1)
+        .mount(&second)
+        .await;
+
+    uv_snapshot!(context.filters(), context.download()
+        .arg("--frozen").arg("-o").arg("first")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}/simple/", first.uri()))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "upstream")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", first.uri()))
+        .env(EnvVars::index_username("MIRROR"), "user")
+        .env(EnvVars::index_password("MIRROR"), "secret"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Downloaded 1 package (0 already existed) to first
+    ");
+    assert_eq!(
+        context.read_bytes("first/basic_package-0.1.0-py3-none-any.whl"),
+        wheel
+    );
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+
+    let context = context.with_cache_dir("second-cache");
+    uv_snapshot!(context.filters(), context.download()
+        .arg("--frozen").arg("-o").arg("second")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}/simple/", second.uri()))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "upstream")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", second.uri())), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Downloaded 1 package (0 already existed) to second
+    ");
+    assert_eq!(
+        context.read_bytes("second/basic_package-0.1.0-py3-none-any.whl"),
+        wheel
+    );
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(
+        origin
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert_eq!(
+        first
+            .received_requests()
+            .await
+            .map(|requests| requests.len()),
+        Some(1)
+    );
+    assert_eq!(
+        second
+            .received_requests()
+            .await
+            .map(|requests| requests.len()),
+        Some(1)
+    );
+    assert!(!context.temp_dir.child(".venv").exists());
+    Ok(())
+}
 
 /// Selected dependency groups contribute Python requirements before marker evaluation.
 #[test]
@@ -780,6 +909,21 @@ async fn download_direct_url_wheel_hash_matches_lockfile() -> Result<()> {
 
     let context = uv_test::test_context_with_versions!(&["3.13"]);
     let server = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let context = context
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(
+            EnvVars::UV_PROXY_INDEX,
+            format!("mirror={}/simple/", proxy.uri()),
+        )
+        .with_env(
+            EnvVars::proxy_index_proxy_for("MIRROR"),
+            "https://pypi.org/simple/",
+        )
+        .with_env(
+            EnvVars::proxy_index_artifact_base_url("MIRROR"),
+            format!("{}/files/", proxy.uri()),
+        );
 
     let wheel_bytes = fs_err::read(
         context
@@ -843,51 +987,11 @@ async fn download_direct_url_wheel_hash_matches_lockfile() -> Result<()> {
         actual, wheel_sha,
         "direct-URL wheel bytes must match the SHA advertised in the `url` fragment",
     );
-    Ok(())
-}
-
-#[test]
-fn download_default_index_local_path_warns() -> Result<()> {
-    // `--default-index` pointing at a local path cannot be used as a mirror for rewriting
-    // `files.pythonhosted.org` URLs, so uv download should warn and fall back to the URLs
-    // recorded in the lockfile. Uses `--frozen` so the resolve step doesn't consult the
-    // (empty) path index.
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
-    context.temp_dir.child("pyproject.toml").write_str(
-        r#"
-        [project]
-        name = "project"
-        version = "0.1.0"
-        requires-python = ">=3.12"
-        dependencies = ["iniconfig"]
-        "#,
-    )?;
-
-    // Generate the lockfile against PyPI first, so `uv.lock` has real URLs.
-    context.lock().assert().success();
-
-    // Point `--default-index` at an empty local directory. The directory must exist
-    // because `IndexUrl::parse` resolves the path.
-    let fake_index = context.temp_dir.child("fake_index");
-    fake_index.create_dir_all()?;
-    let fake_index_url = format!("file://{}", fake_index.path().display());
-
-    let out = context.temp_dir.child("pkgs");
-    uv_snapshot!(
-        context.filters(),
-        context
-            .download()
-            .arg("--frozen")
-            .arg("--default-index")
-            .arg(&fake_index_url)
-            .arg("-o").arg(out.path()),
-        @r"
-        exit_code: 0 (success)
-        ----- stderr -----
-        Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
-        warning: `--default-index` points at a local path; `uv download` cannot rewrite recorded artifact URLs to a filesystem index and will use the URLs in `uv.lock` as-is
-        Downloaded 1 package (0 already existed) to [TEMP_DIR]/pkgs
-        "
+    assert!(
+        proxy
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
     );
     Ok(())
 }
@@ -1018,162 +1122,787 @@ fn download_rejects_unknown_group() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn download_explicit_pypi_simple_with_trailing_slash() -> Result<()> {
-    // Previously `--default-index https://pypi.org/simple/` (with trailing slash) was not
-    // tagged as `IndexUrl::Pypi` and would rewrite artifact URLs to the invalid
-    // `https://pypi.org/packages/...`. Treating it as PyPI itself keeps the real
-    // `files.pythonhosted.org` URLs in place.
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
-    context.temp_dir.child("pyproject.toml").write_str(
-        r#"
-        [project]
-        name = "project"
-        version = "0.1.0"
-        requires-python = ">=3.12"
-        dependencies = ["iniconfig"]
-        "#,
-    )?;
-    context.lock().assert().success();
-
-    let out = context.temp_dir.child("pkgs");
-    let assert = context
-        .download()
-        .arg("--frozen")
-        .arg("--default-index")
-        .arg("https://pypi.org/simple/")
-        .arg("-o")
-        .arg(out.path())
-        .assert()
-        .success();
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
-    assert!(
-        !stderr.contains("will use the URLs in `uv.lock` as-is"),
-        "PyPI should not trigger the mirror-fallback warn path, got:\n{stderr}"
-    );
-    Ok(())
-}
-
-#[test]
-fn download_default_index_non_simple_url_warns() -> Result<()> {
-    // `--default-index` pointing at a URL whose final segment is not `simple` / `+simple`
-    // can't be turned into a mirror base, so uv download should warn and fall back to the
-    // URLs recorded in the lockfile.
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
-    context.temp_dir.child("pyproject.toml").write_str(
-        r#"
-        [project]
-        name = "project"
-        version = "0.1.0"
-        requires-python = ">=3.12"
-        dependencies = ["iniconfig"]
-        "#,
-    )?;
-
-    context.lock().assert().success();
-
-    let out = context.temp_dir.child("pkgs");
-    uv_snapshot!(
-        context.filters(),
+#[tokio::test]
+async fn download_proxy_unauthorized() -> Result<()> {
+    let origin = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_HTTP_RETRIES, "0");
+    let wheel = fs_err::read(
         context
-            .download()
-            .arg("--frozen")
-            .arg("--default-index")
-            .arg("https://example.invalid/pypi/not-ending-in-simple")
-            .arg("-o").arg(out.path()),
-        @r"
-        exit_code: 0 (success)
-        ----- stderr -----
-        Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
-        warning: `--default-index` was provided but its URL does not end in `simple` / `+simple`; `uv download` does not know how to derive a mirror file base and will use the URLs in `uv.lock` as-is
-        Downloaded 1 package (0 already existed) to [TEMP_DIR]/pkgs
-        "
+            .workspace_root
+            .join("test/links/basic_package-0.1.0-py3-none-any.whl"),
+    )?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["basic-package==0.1.0"]
+
+        [[tool.uv.index]]
+        name = "upstream"
+        url = "{origin}/simple/"
+        artifact-base-url = "{origin}/packages/"
+        default = true
+    "#, origin = origin.uri()})?;
+    context.temp_dir.child("uv.lock").write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "basic-package"
+        version = "0.1.0"
+        source = {{ registry = "{origin}/simple/" }}
+        wheels = [{{ url = "{origin}/packages/basic_package-0.1.0-py3-none-any.whl", hash = "sha256:{hash}" }}]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "basic-package" }}]
+
+        [package.metadata]
+        requires-dist = [{{ name = "basic-package", specifier = "==0.1.0" }}]
+    "#, origin = origin.uri()})?;
+    let lock_before = context.read_bytes("uv.lock");
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&proxy)
+        .await;
+    let mut filters = vec![
+        (escape(&proxy.uri()), "[PROXY]".to_owned()),
+        (escape(&origin.uri()), "[ORIGIN]".to_owned()),
+    ];
+    filters.extend(
+        context
+            .filters()
+            .into_iter()
+            .map(|(pattern, replacement)| (pattern.to_owned(), replacement.to_owned())),
+    );
+    uv_snapshot!(filters, context.download()
+        .arg("--frozen").arg("-o").arg("pkgs")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}/simple/", proxy.uri()))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "upstream")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", proxy.uri())), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: failed to fetch `[PROXY]/files/basic_package-0.1.0-py3-none-any.whl`: HTTP 401 Unauthorized
+    ");
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(
+        origin
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        0
+    );
+    assert_eq!(
+        proxy
+            .received_requests()
+            .await
+            .map(|requests| requests.len()),
+        Some(1)
     );
     Ok(())
 }
 
-#[test]
-fn download_default_index_trailing_slash_does_not_force_resolve() -> Result<()> {
-    // `IndexUrl`'s `Hash`/`Eq` are derived from raw URL bytes, and `Lock::satisfies`
-    // builds its remote-index set with `UrlString::from(url)` which is also byte-wise
-    // (see `crates/uv-resolver/src/lock/mod.rs` around line 1925). So lockfile-source
-    // `https://x/simple/` paired with CLI `https://x/simple` would otherwise produce
-    // `MissingRemoteIndex` and force a fresh resolve — which on a flaky mirror can
-    // 302→403 on macOS-only wheels that don't exist locally.
-    //
-    // With alignment, the CLI form is rewritten to match the lockfile, the lock
-    // satisfies on the first try, and `--locked` mode (which would surface a real
-    // mismatch as a hard error) succeeds.
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
-    context.temp_dir.child("pyproject.toml").write_str(
-        r#"
+#[tokio::test]
+async fn download_proxy_forbidden() -> Result<()> {
+    let origin = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_HTTP_RETRIES, "0");
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0-py3-none-any.whl"),
+    )?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
         [project]
         name = "project"
         version = "0.1.0"
         requires-python = ">=3.12"
-        dependencies = ["iniconfig"]
-        "#,
-    )?;
-    // Lock with the trailing-slash form so the lockfile records `.../simple/`.
-    context
-        .lock()
-        .arg("--default-index")
-        .arg("https://pypi.org/simple/")
-        .assert()
-        .success();
+        dependencies = ["basic-package==0.1.0"]
 
-    let out = context.temp_dir.child("pkgs");
-    // Pass the no-slash form. `--locked` keeps the lock file untouched: if alignment
-    // failed and the lock no longer satisfied, the resolver would re-resolve and then
-    // detect a mismatch against the on-disk lock, exiting non-zero — exactly the
-    // signal we want to fail loudly on without depending on stderr line shape.
-    context
-        .download()
-        .arg("--locked")
-        .arg("--default-index")
-        .arg("https://pypi.org/simple")
-        .arg("-o")
-        .arg(out.path())
-        .assert()
-        .success();
+        [[tool.uv.index]]
+        name = "upstream"
+        url = "{origin}/simple/"
+        artifact-base-url = "{origin}/packages/"
+        default = true
+    "#, origin = origin.uri()})?;
+    context.temp_dir.child("uv.lock").write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "basic-package"
+        version = "0.1.0"
+        source = {{ registry = "{origin}/simple/" }}
+        wheels = [{{ url = "{origin}/packages/basic_package-0.1.0-py3-none-any.whl", hash = "sha256:{hash}" }}]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "basic-package" }}]
+
+        [package.metadata]
+        requires-dist = [{{ name = "basic-package", specifier = "==0.1.0" }}]
+    "#, origin = origin.uri()})?;
+    let lock_before = context.read_bytes("uv.lock");
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&proxy)
+        .await;
+    let mut filters = vec![
+        (escape(&proxy.uri()), "[PROXY]".to_owned()),
+        (escape(&origin.uri()), "[ORIGIN]".to_owned()),
+    ];
+    filters.extend(
+        context
+            .filters()
+            .into_iter()
+            .map(|(pattern, replacement)| (pattern.to_owned(), replacement.to_owned())),
+    );
+    uv_snapshot!(filters, context.download()
+        .arg("--frozen").arg("-o").arg("pkgs")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}/simple/", proxy.uri()))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "upstream")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", proxy.uri())), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: failed to fetch `[PROXY]/files/basic_package-0.1.0-py3-none-any.whl`: HTTP 403 Forbidden
+    ");
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(
+        origin
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        0
+    );
+    assert_eq!(
+        proxy
+            .received_requests()
+            .await
+            .map(|requests| requests.len()),
+        Some(1)
+    );
     Ok(())
 }
 
-#[test]
-fn download_locked_accepts_default_index_as_artifact_mirror() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
-    context.temp_dir.child("pyproject.toml").write_str(
-        r#"
+#[tokio::test]
+async fn download_proxy_missing_file() -> Result<()> {
+    let origin = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_HTTP_RETRIES, "0");
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0-py3-none-any.whl"),
+    )?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
         [project]
         name = "project"
         version = "0.1.0"
         requires-python = ">=3.12"
-        dependencies = ["iniconfig"]
-        "#,
+        dependencies = ["basic-package==0.1.0"]
+
+        [[tool.uv.index]]
+        name = "upstream"
+        url = "{origin}/simple/"
+        artifact-base-url = "{origin}/packages/"
+        default = true
+    "#, origin = origin.uri()})?;
+    context.temp_dir.child("uv.lock").write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "basic-package"
+        version = "0.1.0"
+        source = {{ registry = "{origin}/simple/" }}
+        wheels = [{{ url = "{origin}/packages/basic_package-0.1.0-py3-none-any.whl", hash = "sha256:{hash}" }}]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "basic-package" }}]
+
+        [package.metadata]
+        requires-dist = [{{ name = "basic-package", specifier = "==0.1.0" }}]
+    "#, origin = origin.uri()})?;
+    let lock_before = context.read_bytes("uv.lock");
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&proxy)
+        .await;
+    let mut filters = vec![
+        (escape(&proxy.uri()), "[PROXY]".to_owned()),
+        (escape(&origin.uri()), "[ORIGIN]".to_owned()),
+    ];
+    filters.extend(
+        context
+            .filters()
+            .into_iter()
+            .map(|(pattern, replacement)| (pattern.to_owned(), replacement.to_owned())),
+    );
+    uv_snapshot!(filters, context.download()
+        .arg("--frozen").arg("-o").arg("pkgs")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}/simple/", proxy.uri()))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "upstream")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", proxy.uri())), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: failed to fetch `[PROXY]/files/basic_package-0.1.0-py3-none-any.whl`: HTTP 404 Not Found
+    ");
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(
+        origin
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        0
+    );
+    assert_eq!(
+        proxy
+            .received_requests()
+            .await
+            .map(|requests| requests.len()),
+        Some(1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_proxy_hash_mismatch() -> Result<()> {
+    let origin = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_HTTP_RETRIES, "0");
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0-py3-none-any.whl"),
     )?;
-
-    let out = context.temp_dir.child("pkgs");
+    let hash = hex::encode(Sha256::digest(&wheel));
     context
-        .download()
-        .arg("-o")
-        .arg(out.path())
-        .assert()
-        .success();
-    let lock_before = fs_err::read(context.temp_dir.child("uv.lock").path())?;
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["basic-package==0.1.0"]
 
-    // Use an unreachable mirror with an already materialized artifact. Success proves
-    // the mirror does not invalidate the PyPI lock; URL rewrite behavior is covered by
-    // the unit tests in `commands::project::download`.
+        [[tool.uv.index]]
+        name = "upstream"
+        url = "{origin}/simple/"
+        artifact-base-url = "{origin}/packages/"
+        default = true
+    "#, origin = origin.uri()})?;
+    context.temp_dir.child("uv.lock").write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "basic-package"
+        version = "0.1.0"
+        source = {{ registry = "{origin}/simple/" }}
+        wheels = [{{ url = "{origin}/packages/basic_package-0.1.0-py3-none-any.whl", hash = "sha256:{hash}" }}]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "basic-package" }}]
+
+        [package.metadata]
+        requires-dist = [{{ name = "basic-package", specifier = "==0.1.0" }}]
+    "#, origin = origin.uri()})?;
+    let lock_before = context.read_bytes("uv.lock");
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"tampered"))
+        .expect(1)
+        .mount(&proxy)
+        .await;
+    let mut filters = vec![
+        (escape(&proxy.uri()), "[PROXY]".to_owned()),
+        (escape(&origin.uri()), "[ORIGIN]".to_owned()),
+    ];
+    filters.extend(
+        context
+            .filters()
+            .into_iter()
+            .map(|(pattern, replacement)| (pattern.to_owned(), replacement.to_owned())),
+    );
+    uv_snapshot!(filters, context.download()
+        .arg("--frozen").arg("-o").arg("pkgs")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}/simple/", proxy.uri()))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "upstream")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", proxy.uri())), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: hash mismatch for `[PROXY]/files/basic_package-0.1.0-py3-none-any.whl`:
+      expected sha256: 7b6229db79b5800e4e98a351b5628c1c8a944533a2d428aeeaa7275a30d4ea82
+      actual   sha256: d121be3103007b41edf96f8262925f8c7d61894afe9a041843b631f69445bc57
+    ");
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(
+        origin
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        0
+    );
+    assert_eq!(
+        proxy
+            .received_requests()
+            .await
+            .map(|requests| requests.len()),
+        Some(1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_proxy_unmapped_artifact() -> Result<()> {
+    let origin = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_HTTP_RETRIES, "0");
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0-py3-none-any.whl"),
+    )?;
+    let hash = hex::encode(Sha256::digest(&wheel));
     context
-        .download()
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["basic-package==0.1.0"]
+
+        [[tool.uv.index]]
+        name = "upstream"
+        url = "{origin}/simple/"
+        artifact-base-url = "{origin}/packages/"
+        default = true
+    "#, origin = origin.uri()})?;
+    context.temp_dir.child("uv.lock").write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "basic-package"
+        version = "0.1.0"
+        source = {{ registry = "{origin}/simple/" }}
+        wheels = [{{ url = "{origin}/other/basic_package-0.1.0-py3-none-any.whl", hash = "sha256:{hash}" }}]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "basic-package" }}]
+
+        [package.metadata]
+        requires-dist = [{{ name = "basic-package", specifier = "==0.1.0" }}]
+    "#, origin = origin.uri()})?;
+    let lock_before = context.read_bytes("uv.lock");
+    let mut filters = vec![
+        (escape(&proxy.uri()), "[PROXY]".to_owned()),
+        (escape(&origin.uri()), "[ORIGIN]".to_owned()),
+    ];
+    filters.extend(
+        context
+            .filters()
+            .into_iter()
+            .map(|(pattern, replacement)| (pattern.to_owned(), replacement.to_owned())),
+    );
+    uv_snapshot!(filters, context.download()
+        .arg("--frozen").arg("-o").arg("pkgs")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}/simple/", proxy.uri()))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "upstream")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", proxy.uri())), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: Artifact URL `[ORIGIN]/other/basic_package-0.1.0-py3-none-any.whl` does not match the `artifact-base-url` prefix `[ORIGIN]/packages/`
+    ");
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(
+        origin
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert!(
+        proxy
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        0
+    );
+    Ok(())
+}
+
+/// A source-only lock downloads the original archive without preparing or building it.
+#[tokio::test]
+async fn download_proxy_source_from_toml() -> Result<()> {
+    let origin = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_HTTP_RETRIES, "0");
+    let source = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0.tar.gz"),
+    )?;
+    let hash = hex::encode(Sha256::digest(&source));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["basic-package==0.1.0"]
+
+        [[tool.uv.index]]
+        name = "upstream"
+        url = "{origin}/simple/"
+        artifact-base-url = "{origin}/packages/"
+        default = true
+        [[tool.uv.proxy-index]]
+        name = "mirror"
+        url = "{proxy}/simple/"
+        proxy-for = "upstream"
+        artifact-base-url = "{proxy}/files/"
+    "#, origin = origin.uri(), proxy = proxy.uri()})?;
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "basic-package"
+        version = "0.1.0"
+        source = {{ registry = "{origin}/simple/" }}
+        sdist = {{ url = "{origin}/packages/basic_package-0.1.0.tar.gz", hash = "sha256:{hash}" }}
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "basic-package" }}]
+
+        [package.metadata]
+        requires-dist = [{{ name = "basic-package", specifier = "==0.1.0" }}]
+    "#, origin = origin.uri()})?;
+    let lock_before = context.read_bytes("uv.lock");
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0.tar.gz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(source.clone()))
+        .expect(1)
+        .mount(&proxy)
+        .await;
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Downloaded 1 package (0 already existed) to pkgs
+    ");
+    assert_eq!(
+        context.read_bytes("pkgs/basic_package-0.1.0.tar.gz"),
+        source
+    );
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(
+        origin
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert_eq!(
+        proxy
+            .received_requests()
+            .await
+            .map(|requests| requests.len()),
+        Some(1)
+    );
+    assert!(!context.temp_dir.child(".venv").exists());
+    Ok(())
+}
+
+/// Default resolution and locked downloads use the same proxy while retaining canonical URLs.
+#[tokio::test]
+async fn download_proxy_resolve_and_locked() -> Result<()> {
+    let origin = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_HTTP_RETRIES, "0");
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0-py3-none-any.whl"),
+    )?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["basic-package==0.1.0"]
+
+        [[tool.uv.index]]
+        name = "upstream"
+        url = "{origin}/simple/"
+        artifact-base-url = "{origin}/packages/"
+        default = true
+    "#, origin = origin.uri()})?;
+
+    let context = context
+        .with_env(
+            EnvVars::UV_PROXY_INDEX,
+            format!("mirror={}/simple/", proxy.uri()),
+        )
+        .with_env(EnvVars::proxy_index_proxy_for("MIRROR"), "upstream")
+        .with_env(
+            EnvVars::proxy_index_artifact_base_url("MIRROR"),
+            format!("{}/files/", proxy.uri()),
+        );
+    Mock::given(method("GET"))
+        .and(path("/simple/basic-package/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(json!({
+            "meta": { "api-version": "1.1" },
+            "name": "basic-package",
+            "files": [{
+                "filename": "basic_package-0.1.0-py3-none-any.whl",
+                "url": format!("{}/files/basic_package-0.1.0-py3-none-any.whl", proxy.uri()),
+                "hashes": { "sha256": hash },
+                "core-metadata": true,
+                "upload-time": "2024-03-24T00:00:00Z"
+            }]
+        }).to_string(), "application/vnd.pypi.simple.v1+json"))
+        .mount(&proxy)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl.metadata"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("Metadata-Version: 2.3\nName: basic-package\nVersion: 0.1.0\n"),
+        )
+        .mount(&proxy)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel.clone()))
+        .expect(2)
+        .mount(&proxy)
+        .await;
+
+    uv_snapshot!(context.filters(), context.download().arg("-o").arg("resolved"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 2 packages in [TIME]
+    Downloaded 1 package (0 already existed) to resolved
+    ");
+    let lock_before = context.read_bytes("uv.lock");
+    assert_eq!(
+        context.read_bytes("resolved/basic_package-0.1.0-py3-none-any.whl"),
+        wheel
+    );
+
+    let context = context.with_cache_dir("locked-cache");
+    uv_snapshot!(context.filters(), context.download().arg("--locked").arg("-o").arg("locked"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 2 packages in [TIME]
+    Downloaded 1 package (0 already existed) to locked
+    ");
+    assert_eq!(
+        context.read_bytes("locked/basic_package-0.1.0-py3-none-any.whl"),
+        wheel
+    );
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(
+        origin
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert!(!context.temp_dir.child(".venv").exists());
+    Ok(())
+}
+
+/// Index spelling changes follow the upstream lock validation rules.
+#[tokio::test]
+async fn download_proxy_locked_rejects_index_changes() -> Result<()> {
+    let origin = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_HTTP_RETRIES, "0");
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0-py3-none-any.whl"),
+    )?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["basic-package==0.1.0"]
+
+        [[tool.uv.index]]
+        name = "upstream"
+        url = "{origin}/simple/"
+        artifact-base-url = "{origin}/packages/"
+        default = true
+    "#, origin = origin.uri()})?;
+
+    let context = context
+        .with_env(
+            EnvVars::UV_PROXY_INDEX,
+            format!("mirror={}/simple/", proxy.uri()),
+        )
+        .with_env(EnvVars::proxy_index_proxy_for("MIRROR"), "upstream")
+        .with_env(
+            EnvVars::proxy_index_artifact_base_url("MIRROR"),
+            format!("{}/files/", proxy.uri()),
+        );
+    Mock::given(method("GET"))
+        .and(path("/simple/basic-package/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(json!({
+            "meta": { "api-version": "1.1" },
+            "name": "basic-package",
+            "files": [{
+                "filename": "basic_package-0.1.0-py3-none-any.whl",
+                "url": format!("{}/files/basic_package-0.1.0-py3-none-any.whl", proxy.uri()),
+                "hashes": { "sha256": hash },
+                "core-metadata": true,
+                "upload-time": "2024-03-24T00:00:00Z"
+            }]
+        }).to_string(), "application/vnd.pypi.simple.v1+json"))
+        .mount(&proxy)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl.metadata"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("Metadata-Version: 2.3\nName: basic-package\nVersion: 0.1.0\n"),
+        )
+        .mount(&proxy)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel.clone()))
+        .expect(1)
+        .mount(&proxy)
+        .await;
+
+    uv_snapshot!(context.filters(), context.download().arg("-o").arg("resolved"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 2 packages in [TIME]
+    Downloaded 1 package (0 already existed) to resolved
+    ");
+    let lock_before = context.read_bytes("uv.lock");
+    assert_eq!(
+        context.read_bytes("resolved/basic_package-0.1.0-py3-none-any.whl"),
+        wheel
+    );
+
+    uv_snapshot!(context.filters(), context.download()
         .arg("--locked")
-        .env(EnvVars::UV_DEFAULT_INDEX, "https://example.invalid/simple")
-        .arg("-o")
-        .arg(out.path())
-        .assert()
-        .success();
-
-    let lock_after = fs_err::read(context.temp_dir.child("uv.lock").path())?;
-    assert_eq!(lock_after, lock_before, "--locked modified uv.lock");
+        .arg("--default-index").arg(format!("{}/simple", origin.uri()))
+        .arg("-o").arg("locked"), @r"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 2 packages in [TIME]
+    The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+    ");
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(!context.temp_dir.child("locked").exists());
+    assert!(
+        origin
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
     Ok(())
 }

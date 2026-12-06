@@ -88,42 +88,57 @@ verified on the way in. That means the output matches what was published on the 
 tools such as `pip install --require-hashes` will accept it. Local `path` wheels are copied or
 hard-linked from disk; their bytes are whatever you point the dependency at.
 
-## Rewriting PyPI artifact URLs to a mirror
+## Downloading through a proxy index
 
-With `--locked` or `--frozen`, when `--default-index` points at a non-PyPI mirror,
-`uv download` rewrites `https://files.pythonhosted.org/packages/...` URLs recorded in the lockfile to
-`{mirror}/packages/...` **in memory only**. `uv.lock` on disk is not modified, and the SHA-256 hash
-recorded for each file is still verified against the downloaded bytes — a misconfigured mirror
-surfaces as a hash mismatch rather than a silent substitution.
+Configure a [proxy index](../concepts/indexes.md#proxy-indexes) to download locked registry
+artifacts through a mirror while retaining the original index and file URLs in `uv.lock`.
 
-```console
-$ uv lock                                                    # resolves against PyPI as usual
-$ uv download --frozen -o pkgs \
-    --default-index https://pypi.tuna.tsinghua.edu.cn/simple/
-Downloaded 25 packages (0 already existed) to pkgs
+For a lockfile that uses PyPI, the following settings configure the proxy's Simple API endpoint,
+upstream, and artifact prefix.
+
+```bash
+export UV_PROXY_INDEX='mirror=https://proxy.example.com/simple/'
+export UV_PROXY_INDEX_MIRROR_PROXY_FOR='https://pypi.org/simple/'
+export UV_PROXY_INDEX_MIRROR_ARTIFACT_BASE_URL='https://proxy.example.com/packages/'
+
+uv download --frozen -o pkgs
 ```
 
-The rewrite is deliberately narrow:
+`--frozen` selects the versions and files from the existing lockfile for the requested target.
+Changing the proxy leaves the lockfile unchanged. Downloads use the proxy's artifact prefix and
+verify the hashes recorded in the lockfile. An unavailable file, an unmapped URL, or a hash mismatch
+fails the download. Requests for a proxied registry artifact stay on the proxy.
 
-- It applies only to URLs whose host is `files.pythonhosted.org`. URLs from corporate or custom
-  indexes with their own file layout are left untouched — rewriting them to `{mirror}/packages/...`
-  would silently 404.
-- It is skipped when `--default-index` itself points at PyPI.
-- If `--default-index` points at a local path, or at a URL whose final segment is not `simple` /
-  `+simple`, `uv download` emits a warning and falls back to the URLs recorded in `uv.lock`.
+A named custom index also needs its original artifact prefix. An existing index in
+`pyproject.toml` can declare it as follows.
 
-The rewrite is a **download-time** transformation in `--locked` and `--frozen` modes. It does not
-change the lockfile or participate in lock resolution. The lock check runs against the original URLs
-as recorded; only the subsequent HTTP requests go to the mirror. This means:
+```toml
+[[tool.uv.index]]
+name = "upstream"
+url = "https://packages.example.com/simple/"
+artifact-base-url = "https://packages.example.com/packages/"
+default = true
+```
 
-- `uv download --locked --default-index <mirror>` still passes the strict lock consistency check,
-  because the check is performed against the URLs in `uv.lock`, not the rewritten ones.
-- `uv download --frozen --default-index <mirror>` is the typical mirror use case — lock is trusted,
-  and every fetch goes to the mirror.
+Use `UV_PROXY_INDEX_MIRROR_PROXY_FOR=upstream` to proxy that index. The original artifact prefix can
+also be supplied with
+`UV_INDEX_UPSTREAM_ARTIFACT_BASE_URL=https://packages.example.com/packages/`.
+PyPI has a built-in original artifact prefix. Files must have the same relative path after the
+original and proxy prefixes.
+
+Proxy declarations can also be provided in TOML, using the same configuration as `uv sync`.
+Proxy indexes are a preview feature. Set `UV_PREVIEW_FEATURES=proxy-index` to silence the preview
+warning. Credentials for the proxy named `mirror` use `UV_INDEX_MIRROR_USERNAME` and
+`UV_INDEX_MIRROR_PASSWORD`.
+
+Use `--locked` to check that the project and lockfile agree before downloading. `--default-index`
+selects the ordinary resolution index. Its URL follows the upstream lock validation rules,
+including trailing-slash differences. To migrate scripts that used `--default-index` as a
+download-time mirror override, configure a proxy for the index already recorded in the lockfile.
 
 Without `--locked` or `--frozen`, `uv download` follows the same lock behavior as `uv sync`:
-`--default-index` participates in resolution, and any resulting source or artifact URL changes are
-written to `uv.lock`.
+it resolves dependencies when needed and writes the resulting lockfile. Direct URL dependencies
+use their recorded URLs.
 
 ## See also
 
