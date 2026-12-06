@@ -18,9 +18,9 @@ use uv_configuration::{
     AddBoundsKind, AnnotationStyle, Attestations, AuditOutputFormat, AuthorFrom, ColorChoice,
     ExcludeNewerPackageEntry, ExportFormat, ForkStrategy, IndexStrategy, KeyringProviderType,
     ListFormat, MetadataOutputVersion, PackageNameSpecifier, PipCompileFormat, PipInstallFormat,
-    PlatformOs, PrereleaseMode, PrereleasePackageEntry, ProjectBuildBackend, PyImpl,
-    PythonListFormat, ResolutionMode, SyncFormat, TargetTriple, TreeFormat, TrustedHost,
-    TrustedPublishing, VersionBump, VersionBumpSpec, VersionControlSystem, VersionFormat,
+    PrereleaseMode, PrereleasePackageEntry, ProjectBuildBackend, PythonListFormat, ResolutionMode,
+    SyncFormat, TargetTriple, TreeFormat, TrustedHost, TrustedPublishing, VersionBump,
+    VersionBumpSpec, VersionControlSystem, VersionFormat,
 };
 use uv_distribution_types::{
     ConfigSettingEntry, ConfigSettingPackageEntry, ExcludeNewerOverride, Index, IndexName,
@@ -28,10 +28,9 @@ use uv_distribution_types::{
 };
 use uv_normalize::{ExtraName, GroupName, PackageName, PipGroupName};
 use uv_pep508::{MarkerTree, Requirement, VerbatimUrl};
-use uv_platform_tags::Arch;
 use uv_preview::{MaybePreviewFeature, PreviewFeature};
 use uv_pypi_types::VerbatimParsedUrl;
-use uv_python_types::{PythonPreference, PythonVersion};
+use uv_python_types::{ImplementationName, PythonPreference, PythonVersion};
 use uv_redacted::SafeUrl;
 use uv_settings::{BuildPackageList, PythonInstallMirrors, TlsCaStore};
 use uv_static::EnvVars;
@@ -994,8 +993,8 @@ pub enum ProjectCommand {
     Sync(SyncArgs),
     /// Download the project's dependencies into a directory without installing them.
     ///
-    /// Resolves `uv.lock` for the requested target platform and writes every wheel
-    /// (and any sdists referenced by the lockfile) into `--output-dir`.
+    /// Resolves `uv.lock` for the requested target platform and writes one selected wheel
+    /// or source distribution per dependency into `--output-dir`.
     ///
     /// Does not create or modify a virtual environment. The current project and
     /// virtual workspace roots are silently omitted; other workspace members,
@@ -1346,20 +1345,10 @@ fn parse_maybe_string(input: &str) -> Result<Maybe<String>, String> {
     }
 }
 
-fn parse_platform_os(raw: &str) -> Result<PlatformOs, String> {
-    raw.parse()
-}
-
-fn parse_platform_machine(raw: &str) -> Result<Arch, String> {
-    uv_configuration::parse_machine(raw)
-}
-
-fn parse_platform_glibc(raw: &str) -> Result<(u16, u16), String> {
-    uv_configuration::parse_glibc(raw)
-}
-
-fn parse_platform_implementation(raw: &str) -> Result<PyImpl, String> {
-    raw.parse()
+fn parse_platform_implementation(raw: &str) -> Result<ImplementationName, String> {
+    raw.trim()
+        .parse::<ImplementationName>()
+        .map_err(|error| error.to_string())
 }
 
 /// Arguments for constraining, overriding, and excluding dependencies with requirements files.
@@ -3631,37 +3620,44 @@ pub struct SyncArgs {
 
 #[derive(Args)]
 pub struct DownloadArgs {
-    /// The target operating system: `linux`, `windows`, or `macos`.
+    /// The target platform, using the same target triples as `uv sync`.
     ///
-    /// Case-insensitive. Accepts aliases `win32` for Windows and `darwin` / `osx` for macOS.
-    /// Defaults to the current host OS.
-    #[arg(long, value_parser = parse_platform_os)]
-    pub platform: Option<PlatformOs>,
+    /// Takes precedence over `--platform`, `--machine`, and `--glibc`.
+    #[arg(long, help_heading = "Python options")]
+    pub python_platform: Option<TargetTriple>,
 
-    /// The target machine/architecture, e.g. `x64`, `aarch64`. Defaults to the current host machine. Run `uv help download` for all supported values.
+    /// The target operating system: linux, windows, or macos.
     ///
-    /// Supported values: `x86_64` (aliases `amd64`, `x86-64`, `x64`) and `aarch64` (alias `arm64`).
-    /// Case-insensitive.
-    #[arg(long, value_parser = parse_platform_machine)]
-    pub machine: Option<Arch>,
+    /// Defaults to the selected interpreter's operating system. A standalone `--glibc`
+    /// selects Linux. Ignored when `--python-platform` is provided.
+    #[arg(long)]
+    pub platform: Option<String>,
 
-    /// The target manylinux glibc baseline, as `MAJOR.MINOR` (e.g. `2.28`) [default: 2.28].
+    /// The target architecture, defaulting to the selected interpreter's architecture.
     ///
-    /// This is the manylinux compatibility level the downloaded wheels must match
-    /// (e.g. `2.28` selects `manylinux_2_28` wheels); it is *not* a probe of the
-    /// host's glibc. Only valid with `--platform=linux`. Supported values: `2.17`,
-    /// `2.28`, `2.31`–`2.40`.
-    #[arg(long, value_parser = parse_platform_glibc)]
-    pub glibc: Option<(u16, u16)>,
+    /// Accepts uv architecture names and the aliases x64, amd64, and arm64.
+    /// Ignored when `--python-platform` is provided.
+    #[arg(long)]
+    pub machine: Option<String>,
 
-    /// The Python implementation. Only `CPython` is supported today.
-    #[arg(
-        long,
-        alias = "impl",
-        value_parser = parse_platform_implementation,
-        default_value = "CPython"
-    )]
-    pub implementation: PyImpl,
+    /// The manylinux glibc baseline, as `MAJOR.MINOR` or `MAJOR_MINOR`.
+    ///
+    /// Defaults to uv's baseline for the target architecture. Implies Linux when
+    /// `--platform` is omitted. Ignored when `--python-platform` is provided.
+    #[arg(long)]
+    pub glibc: Option<String>,
+
+    /// The Python implementation, combined with `--python` to select an interpreter.
+    #[arg(long, alias = "impl", value_parser = parse_platform_implementation)]
+    pub implementation: Option<ImplementationName>,
+
+    /// Download dependencies for every workspace member.
+    #[arg(long, conflicts_with = "package")]
+    pub all_packages: bool,
+
+    /// Download dependencies for the specified workspace members.
+    #[arg(long, conflicts_with = "all_packages", value_hint = ValueHint::Other)]
+    pub package: Vec<PackageName>,
 
     /// The directory to write wheels / sdists into.
     ///
@@ -3697,37 +3693,8 @@ pub struct DownloadArgs {
     #[arg(long, overrides_with("all_extras"), hide = true)]
     pub no_all_extras: bool,
 
-    /// Include the development dependency group.
-    #[arg(long, overrides_with("no_dev"), hide = true, value_parser = clap::builder::BoolishValueParser::new())]
-    pub dev: bool,
-
-    /// Disable the development dependency group.
-    #[arg(long, overrides_with("dev"), value_parser = clap::builder::BoolishValueParser::new())]
-    pub no_dev: bool,
-
-    /// Only include the development dependency group.
-    #[arg(long, conflicts_with_all = ["group", "all_groups", "no_dev"])]
-    pub only_dev: bool,
-
-    /// Include dependencies from the specified dependency group.
-    #[arg(long, conflicts_with_all = ["only_group", "only_dev"], value_hint = ValueHint::Other)]
-    pub group: Vec<GroupName>,
-
-    /// Disable the specified dependency group.
-    #[arg(long, env = EnvVars::UV_NO_GROUP, value_delimiter = ' ', value_hint = ValueHint::Other)]
-    pub no_group: Vec<GroupName>,
-
-    /// Ignore the default dependency groups.
-    #[arg(long, env = EnvVars::UV_NO_DEFAULT_GROUPS, value_parser = clap::builder::BoolishValueParser::new())]
-    pub no_default_groups: bool,
-
-    /// Only include dependencies from the specified dependency group.
-    #[arg(long, conflicts_with_all = ["group", "dev", "all_groups"], value_hint = ValueHint::Other)]
-    pub only_group: Vec<GroupName>,
-
-    /// Include dependencies from all dependency groups.
-    #[arg(long, conflicts_with_all = ["only_group", "only_dev"])]
-    pub all_groups: bool,
+    #[command(flatten)]
+    pub dependency_groups: ConflictCheckedDependencyGroupsArgs,
 
     /// Assert that the `uv.lock` will remain unchanged [env: UV_LOCKED=]
     ///

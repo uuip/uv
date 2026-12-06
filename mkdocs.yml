@@ -195,6 +195,7 @@ nav:
       - Using tools: guides/tools.md
       - Working on projects: guides/projects.md
       - Publishing packages: guides/package.md
+      - Downloading dependencies: guides/download.md
       - Migration:
           - guides/migration/index.md
           - From pip to a uv project: guides/migration/pip-to-project.md

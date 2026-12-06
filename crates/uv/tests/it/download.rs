@@ -11,6 +11,220 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use uv_static::EnvVars;
 use uv_test::uv_snapshot;
 
+/// An explicit full refresh permits regenerating a lock after a preview is disabled.
+#[test]
+fn download_refresh_disabled_preview_lock() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/ok-1.0.0-py3-none-any.whl"),
+    )?;
+    context
+        .temp_dir
+        .child("ok-1.0.0-py3-none-any.whl")
+        .write_binary(&wheel)?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok"]
+        [tool.uv.sources]
+        ok = { path = "ok-1.0.0-py3-none-any.whl" }
+    "#,
+    )?;
+    context
+        .lock()
+        .arg("--offline")
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .assert()
+        .success();
+    assert!(
+        context
+            .read("uv.lock")
+            .contains("requires-preview-features")
+    );
+    uv_snapshot!(context.filters(), context.download().arg("--refresh").arg("--no-index")
+        .arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 2 packages in [TIME]
+    Downloaded 1 package (0 already existed) to pkgs
+    ");
+    assert!(
+        !context
+            .read("uv.lock")
+            .contains("requires-preview-features")
+    );
+    assert_eq!(context.read_bytes("pkgs/ok-1.0.0-py3-none-any.whl"), wheel);
+    Ok(())
+}
+
+/// Revision 3 locks need group Python constraints from the available manifest.
+#[test]
+fn download_legacy_lock_group_python_requirement() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12", "3.13"]);
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/ok-1.0.0-py3-none-any.whl"),
+    )?;
+    context
+        .temp_dir
+        .child("ok-1.0.0-py3-none-any.whl")
+        .write_binary(&wheel)?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+        [dependency-groups]
+        dev = ["ok; python_version >= '3.13'"]
+        [tool.uv.dependency-groups]
+        dev = { requires-python = ">=3.13" }
+        [tool.uv.sources]
+        ok = { path = "ok-1.0.0-py3-none-any.whl" }
+    "#,
+    )?;
+    context
+        .lock()
+        .arg("--python")
+        .arg("3.13")
+        .arg("--offline")
+        .assert()
+        .success();
+    let mut lock = context.read("uv.lock").parse::<toml_edit::DocumentMut>()?;
+    lock["revision"] = toml_edit::value(3);
+    if let Some(packages) = lock["package"].as_array_of_tables_mut() {
+        for package in packages.iter_mut() {
+            package.remove("group-requires-python");
+            package.remove("default-groups");
+        }
+    }
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&lock.to_string())?;
+    let before = context.read_bytes("uv.lock");
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline")
+        .arg("--python").arg("3.12").arg("--group").arg("dev").arg("-o").arg("old"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: The requested interpreter resolved to Python 3.12.[X], which is incompatible with the project's Python requirement: `>=3.13` (from `tool.uv.dependency-groups.dev.requires-python`).
+    ");
+    assert!(!context.temp_dir.child("old").exists());
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline")
+        .arg("--python").arg("3.13").arg("--group").arg("dev").arg("-o").arg("new"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Downloaded 1 package (0 already existed) to new
+    ");
+    assert_eq!(context.read_bytes("new/ok-1.0.0-py3-none-any.whl"), wheel);
+    assert_eq!(context.read_bytes("uv.lock"), before);
+    let stricter = context.read("uv.lock").replacen(">=3.12", ">=3.14", 1);
+    context.temp_dir.child("uv.lock").write_str(&stricter)?;
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline")
+        .arg("--python").arg("3.13").arg("--group").arg("dev").arg("-o").arg("strict"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    error: Python 3.13.[X] does not satisfy the lockfile's Python requirement: >=3.14
+    ");
+    assert!(!context.temp_dir.child("strict").exists());
+    assert_eq!(context.read("uv.lock"), stricter);
+    Ok(())
+}
+
+/// Invalid partial targets must be rejected even if no interpreter can be discovered.
+#[test]
+fn download_rejects_impossible_partial_target() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    uv_snapshot!(context.filters(), context.download().arg("--glibc").arg("2.27")
+        .arg("--python").arg(context.temp_dir.child("missing-python").path())
+        .arg("-o").arg("pkgs"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unsupported target combination for --platform, --machine and --glibc
+    ");
+    assert!(!context.temp_dir.child("pkgs").exists());
+}
+
+/// Shared group arguments retain environment exclusions and explicit CLI precedence.
+#[test]
+fn download_shared_dependency_groups() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.13"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = []
+
+        [dependency-groups]
+        dev = ["ok==1.0.0"]
+        qa = ["basic-package==0.1.0"]
+    "#,
+    )?;
+    let links = context.workspace_root.join("test/links");
+
+    uv_snapshot!(context.filters(), context.download()
+        .arg("--no-index").arg("--find-links").arg(&links)
+        .arg("-o").arg("excluded").env(EnvVars::UV_NO_GROUP, "dev"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Resolved 3 packages in [TIME]
+    Downloaded 0 packages (0 already existed) to excluded
+    ");
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("excluded").path())?.count(),
+        0
+    );
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen")
+        .arg("--all-groups").arg("--no-group").arg("qa")
+        .arg("-o").arg("override").env(EnvVars::UV_NO_GROUP, "dev"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Downloaded 1 package (0 already existed) to override
+    ");
+    assert_eq!(
+        context.read_bytes("override/ok-1.0.0-py3-none-any.whl"),
+        fs_err::read(links.join("ok-1.0.0-py3-none-any.whl"))?
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("override").path())?.count(),
+        1
+    );
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen")
+        .arg("--only-group").arg("qa").arg("-o").arg("only"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Downloaded 1 package (0 already existed) to only
+    ");
+    assert_eq!(
+        context.read_bytes("only/basic_package-0.1.0-py3-none-any.whl"),
+        fs_err::read(links.join("basic_package-0.1.0-py3-none-any.whl"))?
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("only").path())?.count(),
+        1
+    );
+    Ok(())
+}
+
 /// Switching proxies must download the locked wheel even when neither proxy serves a listing.
 #[tokio::test]
 async fn download_proxy_switch_preserves_locked_wheel() -> Result<()> {
@@ -501,6 +715,8 @@ fn download_glibc_on_non_linux_errors() -> Result<()> {
             .arg("windows")
             .arg("--glibc")
             .arg("2.28")
+            .arg("--python")
+            .arg(context.temp_dir.child("missing-python").path())
             .arg("-o")
             .arg(context.temp_dir.child("out").path()),
         @r"
@@ -513,21 +729,19 @@ fn download_glibc_on_non_linux_errors() -> Result<()> {
 }
 
 #[test]
-fn download_rejects_unsupported_machine() {
+fn download_rejects_unknown_machine() {
     let context = uv_test::test_context_with_versions!(&["3.12"]);
 
-    uv_snapshot!(context.filters(), context.download().arg("--machine").arg("riscv64").arg("-o").arg("pkgs"), @r"
+    uv_snapshot!(context.filters(), context.download().arg("--machine").arg("invalid").arg("-o").arg("pkgs"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: invalid value 'riscv64' for '--machine <MACHINE>': unsupported machine `riscv64`; expected `x86_64` or `aarch64`
-
-    For more information, try '--help'.
+    error: invalid --machine: Unknown architecture: invalid
     ");
     assert!(!context.temp_dir.child("pkgs").exists());
 }
 
 #[test]
-fn download_implementation_non_cpython_errors() -> Result<()> {
+fn download_rejects_unknown_implementation() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"]);
     context.temp_dir.child("pyproject.toml").write_str(
         r#"
@@ -544,13 +758,13 @@ fn download_implementation_non_cpython_errors() -> Result<()> {
         context
             .download()
             .arg("--implementation")
-            .arg("PyPy")
+            .arg("invalid")
             .arg("-o")
             .arg(context.temp_dir.child("out").path()),
         @r"
         exit_code: 2 (failure)
         ----- stderr -----
-        error: invalid value 'PyPy' for '--implementation <IMPLEMENTATION>': unsupported Python implementation `pypy`; only `CPython` is supported
+        error: invalid value 'invalid' for '--implementation <IMPLEMENTATION>': Unknown Python implementation `invalid`
 
         For more information, try '--help'.
         "
@@ -591,13 +805,35 @@ fn download_linux_aarch64_manylinux_2_28() -> Result<()> {
         .assert()
         .success();
 
-    let has_aarch64 = fs_err::read_dir(out.path())?.any(|entry| {
-        entry
-            .ok()
-            .map(|e| e.file_name().to_string_lossy().contains("aarch64"))
-            .unwrap_or(false)
-    });
-    assert!(has_aarch64, "expected an aarch64 wheel in {:?}", out.path());
+    let filename =
+        "charset_normalizer-3.3.2-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl";
+    let expected = fs_err::read(out.child(filename).path())?;
+    assert_eq!(fs_err::read_dir(out.path())?.count(), 1);
+    let lock_before = context.read_bytes("uv.lock");
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen")
+        .arg("--python-platform").arg("aarch64-manylinux_2_28")
+        .arg("-o").arg("explicit"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Downloaded 1 package (0 already existed) to explicit
+    ");
+    assert_eq!(context.read_bytes(format!("explicit/{filename}")), expected);
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen")
+        .arg("--python-platform").arg("aarch64-manylinux_2_28")
+        .arg("--platform").arg("ignored")
+        .arg("--machine").arg("wasm32").arg("--glibc").arg("ignored")
+        .arg("-o").arg("override"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Downloaded 1 package (0 already existed) to override
+    ");
+    assert_eq!(context.read_bytes(format!("override/{filename}")), expected);
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
     Ok(())
 }
 
@@ -1903,6 +2139,395 @@ async fn download_proxy_locked_rejects_index_changes() -> Result<()> {
             .received_requests()
             .await
             .is_some_and(|requests| requests.is_empty())
+    );
+    Ok(())
+}
+/// A convenience architecture flag uses the same marker environment as an upstream target.
+#[test]
+fn download_riscv64_markers() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig==2.0.0; platform_machine == 'riscv64'"]
+    "#,
+    )?;
+    uv_snapshot!(context.filters(), context.download().arg("--platform").arg("linux")
+        .arg("--machine").arg("riscv64").arg("-o").arg("riscv"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 2 packages in [TIME]
+    Downloaded 1 package (0 already existed) to riscv
+    ");
+    let lock_before = context.read_bytes("uv.lock");
+    uv_snapshot!(context.filters(), context.download().arg("--frozen")
+        .arg("--python-platform").arg("riscv64-unknown-linux").arg("-o").arg("explicit"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Downloaded 1 package (0 already existed) to explicit
+    ");
+    assert_eq!(
+        context.read_bytes("riscv/iniconfig-2.0.0-py3-none-any.whl"),
+        context.read_bytes("explicit/iniconfig-2.0.0-py3-none-any.whl")
+    );
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    Ok(())
+}
+
+#[test]
+fn download_implementation_conflicts_with_python_request() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+    "#,
+    )?;
+    uv_snapshot!(context.filters(), context.download()
+        .arg("--python").arg("pypy3.12")
+        .arg("--implementation").arg("cpython")
+        .arg("-o").arg("pkgs"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Python request conflicts with --implementation cpython
+    ");
+    assert!(!context.temp_dir.child("pkgs").exists());
+    Ok(())
+}
+
+/// Frozen member downloads retain member credentials while using native package selection.
+#[tokio::test]
+async fn download_workspace_selection_and_member_credentials() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.13"]);
+    let server = MockServer::start().await;
+    let wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/basic_package-0.1.0-py3-none-any.whl"),
+    )?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "root"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["iniconfig==2.0.0"]
+
+        [tool.uv.workspace]
+        members = ["member"]
+    "#,
+    )?;
+    let member = context.temp_dir.child("member/pyproject.toml");
+    member.write_str(&formatdoc! {r#"
+        [project]
+        name = "child"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["basic-package @ {server}/files/basic_package-0.1.0-py3-none-any.whl"]
+
+        [tool.uv]
+        package = true
+    "#, server = server.uri()})?;
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel.clone()))
+        .mount(&server)
+        .await;
+    context.lock().assert().success();
+    let lock_before = context.read_bytes("uv.lock");
+    member.write_str(&context.read("member/pyproject.toml").replace(
+        &server.uri(),
+        &format!("http://user:secret@{}", server.address()),
+    ))?;
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/files/basic_package-0.1.0-py3-none-any.whl"))
+        .and(basic_auth("user", "secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel.clone()))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("-o").arg("root"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Downloaded 1 package (0 already existed) to root
+    ");
+    assert!(
+        context
+            .temp_dir
+            .child("root/iniconfig-2.0.0-py3-none-any.whl")
+            .exists()
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("root").path())?.count(),
+        1
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen")
+        .arg("--package").arg("child").arg("--implementation").arg("CPython")
+        .arg("-o").arg("member-out"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Downloaded 1 package (0 already existed) to member-out
+    ");
+    assert_eq!(
+        context.read_bytes("member-out/basic_package-0.1.0-py3-none-any.whl"),
+        wheel
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("member-out").path())?.count(),
+        1
+    );
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen")
+        .arg("--all-packages").arg("-o").arg("all"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    warning: Skipping local/editable source `child` (not materialized into --output-dir)
+    Downloaded 2 packages (0 already existed) to all
+    ");
+    assert_eq!(
+        context.read_bytes("all/basic_package-0.1.0-py3-none-any.whl"),
+        wheel
+    );
+    assert!(
+        context
+            .temp_dir
+            .child("all/iniconfig-2.0.0-py3-none-any.whl")
+            .exists()
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("all").path())?.count(),
+        2
+    );
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(!context.temp_dir.child(".venv").exists());
+    Ok(())
+}
+
+#[test]
+fn download_frozen_without_manifest() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig==2.0.0"]
+    "#,
+    )?;
+    context.lock().assert().success();
+    let lock_before = context.read_bytes("uv.lock");
+    fs_err::remove_file(context.temp_dir.child("pyproject.toml").path())?;
+    uv_snapshot!(context.filters(), context.download().arg("--frozen")
+        .arg("--preview-features").arg("frozen-lockfile")
+        .arg("--group").arg("missing")
+        .arg("--python").arg(context.temp_dir.child("missing-python").path())
+        .arg("-o").arg("pkgs"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Group `missing` is not defined in the project's `dependency-groups` table
+    ");
+    assert!(!context.temp_dir.child("pkgs").exists());
+    uv_snapshot!(context.filters(), context.download().arg("--frozen")
+        .arg("--preview-features").arg("frozen-lockfile")
+        .arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Downloaded 1 package (0 already existed) to pkgs
+    ");
+    assert!(
+        context
+            .temp_dir
+            .child("pkgs/iniconfig-2.0.0-py3-none-any.whl")
+            .exists()
+    );
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(!context.temp_dir.child(".venv").exists());
+    Ok(())
+}
+
+/// Upgrade refreshes a still-fresh index response before selecting a new version.
+#[tokio::test]
+async fn download_upgrade_refreshes_index() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let server = MockServer::start().await;
+    let first = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/ok-1.0.0-py3-none-any.whl"),
+    )?;
+    let second = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/ok-2.0.0-py3-none-any.whl"),
+    )?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok"]
+
+        [[tool.uv.index]]
+        url = "{server}/simple/"
+        default = true
+    "#, server = server.uri()})?;
+    Mock::given(method("GET"))
+        .and(path("/simple/ok/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(
+                    json!({
+                        "meta": {"api-version": "1.1"}, "name": "ok",
+                        "files": [{
+                            "filename": "ok-1.0.0-py3-none-any.whl",
+                            "url": format!("{}/files/ok-1.0.0-py3-none-any.whl", server.uri()),
+                            "hashes": {"sha256": hex::encode(Sha256::digest(&first))},
+                            "core-metadata": true, "upload-time": "2024-03-24T00:00:00Z"
+                        }]
+                    })
+                    .to_string(),
+                    "application/vnd.pypi.simple.v1+json",
+                )
+                .insert_header("cache-control", "public, max-age=3600"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/ok-1.0.0-py3-none-any.whl.metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "Metadata-Version: 2.3
+Name: ok
+Version: 1.0.0
+Requires-Python: >=3.8
+",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/ok-1.0.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(first.clone()))
+        .mount(&server)
+        .await;
+    uv_snapshot!(context.filters(), context.download().arg("-o").arg("first"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 2 packages in [TIME]
+    Downloaded 1 package (0 already existed) to first
+    ");
+    assert_eq!(context.read_bytes("first/ok-1.0.0-py3-none-any.whl"), first);
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/simple/ok/"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                json!({
+                    "meta": {"api-version": "1.1"}, "name": "ok",
+                    "files": [{
+                        "filename": "ok-2.0.0-py3-none-any.whl",
+                        "url": format!("{}/files/ok-2.0.0-py3-none-any.whl", server.uri()),
+                        "hashes": {"sha256": hex::encode(Sha256::digest(&second))},
+                        "core-metadata": true, "upload-time": "2024-03-24T00:00:00Z"
+                    }]
+                })
+                .to_string(),
+                "application/vnd.pypi.simple.v1+json",
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/ok-2.0.0-py3-none-any.whl.metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "Metadata-Version: 2.3
+Name: ok
+Version: 2.0.0
+Requires-Python: >=3.8
+",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/ok-2.0.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(second.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    uv_snapshot!(context.filters(), context.download().arg("--upgrade").arg("-o").arg("second"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 2 packages in [TIME]
+    Downloaded 1 package (0 already existed) to second
+    ");
+    assert_eq!(
+        context.read_bytes("second/ok-2.0.0-py3-none-any.whl"),
+        second
+    );
+    assert!(
+        !context
+            .temp_dir
+            .child("second/ok-1.0.0-py3-none-any.whl")
+            .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn download_implementation_preserves_pinned_version() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+    "#,
+    )?;
+    context
+        .temp_dir
+        .child(".python-version")
+        .write_str("pypy3.12")?;
+    uv_snapshot!(context.filters(), context.download()
+        .arg("--implementation").arg(" CP ").arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 1 package in [TIME]
+    Downloaded 0 packages (0 already existed) to pkgs
+    ");
+    assert!(!context.temp_dir.child(".venv").exists());
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        0
     );
     Ok(())
 }

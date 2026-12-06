@@ -2990,6 +2990,7 @@ async fn run_project(
             // Resolve the settings from the command-line arguments and workspace configuration.
             let args = settings::DownloadSettings::resolve(*args, filesystem, environment)?;
             show_settings!(args);
+            let allow_preview_downgrade = matches!(args.refresh, Refresh::All(_));
 
             // Check for conflicts between offline and refresh.
             globals
@@ -2997,7 +2998,10 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh)?;
 
             // Initialize the cache.
-            let cache = cache.init().await?.with_refresh(args.refresh);
+            let cache = cache.init().await?.with_refresh(
+                args.refresh
+                    .combine(Refresh::from(args.settings.upgrade.clone())),
+            );
 
             Box::pin(commands::download(
                 project_dir,
@@ -3006,13 +3010,17 @@ async fn run_project(
                 args.extras,
                 args.groups,
                 args.output_dir,
+                args.python_platform,
                 args.platform,
                 args.machine,
                 args.glibc,
                 args.implementation,
+                args.all_packages,
+                args.package,
                 args.python,
                 args.install_mirrors,
                 globals.python_preference,
+                globals.python_arch,
                 globals.python_downloads,
                 args.settings,
                 client_builder.subcommand(vec!["download".to_owned()]),
@@ -3022,6 +3030,7 @@ async fn run_project(
                 workspace_cache,
                 printer,
                 globals.preview,
+                allow_preview_downgrade,
             ))
             .await
         }

@@ -1,7 +1,7 @@
 # Downloading dependencies into a wheelhouse
 
-`uv download` resolves a project's `uv.lock` for a target platform and writes every wheel (and any
-sdists referenced by the lockfile) into an output directory, **without** creating a virtual
+`uv download` resolves a project's `uv.lock` for a target platform and writes the selected wheel or
+sdist for each dependency into an output directory, **without** creating a virtual
 environment or installing anything. Use it to pre-populate an offline wheelhouse, build a container
 image in multiple layers, or hand off a frozen artifact set to another environment.
 
@@ -18,35 +18,63 @@ is the only required flag; everything else defaults to the host environment.
 
 ## Cross-platform target
 
-To populate a wheelhouse for an aarch64 Linux container from a developer laptop:
+By default, downloads use the selected Python interpreter's native platform and wheel tags.
+Use the same target triples as `uv sync` to select a different target:
 
 ```console
-$ uv download \
-    --platform linux \
-    --machine aarch64 \
-    --glibc 2.28 \
-    -o aarch64-wheels
+$ uv download --frozen --python 3.12 \
+    --python-platform aarch64-manylinux_2_28 -o aarch64-wheels
 ```
 
-The target must evaluate against one of the lockfile's `tool.uv.environments` markers, matching the
-check performed by `uv sync`. Otherwise, `uv download` exits with an error pointing at the relevant
-environment configuration.
+The convenience flags produce the same selection for the same Python version and implementation:
 
-## Flags
+```console
+$ uv download --frozen --python 3.12 \
+    --platform linux --machine aarch64 --glibc 2.28 -o aarch64-wheels
+```
 
-| Flag                 | Default             | Accepts                                                                                                                            |
-| -------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `--platform`         | host OS             | `linux`, `windows` (alias `win32`), `macos` (aliases `darwin`, `osx`)                                                              |
-| `--machine`          | host arch           | `x86_64` (aliases `amd64`, `x86-64`, `x64`), `aarch64` (alias `arm64`) |
-| `--glibc`            | `2.28` (Linux only) | `MAJOR.MINOR` (e.g. `2.28`) or `MAJOR_MINOR` (e.g. `2_28`)                                                                         |
-| `--implementation`   | `CPython`           | `CPython` only (other implementations deferred)                                                                                    |
-| `-o`, `--output-dir` | required            | any directory, created if missing                                                                                                  |
+An explicit `--python-platform` takes precedence over `--platform`, `--machine`, and `--glibc`.
+The convenience flags can be supplied individually:
 
-All values are case-insensitive. `--glibc` is rejected for non-Linux targets.
+| Flag | Meaning | Default |
+| --- | --- | --- |
+| `--platform` | Target OS, accepting `linux`, `windows` / `win32`, and `macos` / `darwin` / `osx` | Interpreter OS |
+| `--machine` | An architecture understood by uv, including `riscv64`, `s390x`, `ppc64le`, and `loongarch64` | Interpreter architecture |
+| `--glibc` | A manylinux baseline as `MAJOR.MINOR` or `MAJOR_MINOR` | Upstream default for the target architecture |
+| `--implementation` | A Python implementation used with `--python` to discover an interpreter | Upstream interpreter selection |
 
-Standard project-wide flags are supported: `--extra`, `--all-extras`, `--group`, `--only-group`,
-`--no-default-groups`, `--dev`/`--no-dev`, `--locked`, `--frozen`, `--refresh`, plus the usual
-index, keyring, and build options.
+A standalone `--glibc` implies Linux. Combining it with an explicit non-Linux `--platform` fails.
+The upstream target representation determines the supported combinations and baselines.
+For example, Linux defaults to glibc 2.28 for aarch64, 2.36 for loongarch64, and 2.39 for riscv64.
+Architecture aliases such as `x64`, `amd64`, and `arm64` remain available.
+
+Python implementation selection is independent of the target platform. Explicitly conflicting
+`--python` and `--implementation` requests fail. The resulting wheel tags use the actual
+interpreter's implementation and ABI.
+
+The target must satisfy the lockfile's `tool.uv.environments` markers. Otherwise, the command exits
+with an error identifying the unsupported target environment.
+
+## Workspace selection
+
+The default selection follows `uv sync`: download the current project's dependency closure.
+Use `--package <name>` for specific workspace members, or `--all-packages` for the complete
+workspace. A non-project workspace root uses the upstream workspace selection rules.
+
+Standard dependency options include `--extra`, `--all-extras`, `--group`, `--only-group`,
+`--no-default-groups`, and `--no-dev`. The selected member's default groups and Python requirements
+apply to its download when the lockfile records this metadata (revision 5 or later).
+With an older lockfile, run from the member directory or explicitly select its dependency groups.
+The available manifests provide group-specific Python requirements missing from older lockfiles.
+
+`--frozen` also supports the upstream frozen lockfile discovery flow when manifests are absent,
+using the default groups and member paths recorded in a compatible lockfile. With a workspace
+manifest, uv can read dependency credentials from the member manifests. When uv uses only the
+lockfile, supply credentials separately for any private sources.
+
+Use `--locked` to check that the project and lockfile agree. Ordinary downloads resolve and update
+the lockfile when necessary. `--upgrade` and `--upgrade-package` include their upstream cache
+refresh behavior.
 
 ## Interaction with Python interpreters
 
@@ -143,7 +171,7 @@ use their recorded URLs.
 ## See also
 
 - [`uv sync`](../concepts/projects/sync.md) — creates or updates a `.venv`.
-- [`uv lock`](../concepts/projects/sync.md#checking-the-status-of-the-lockfile) — updates the
+- [`uv lock`](../concepts/projects/sync.md#checking-the-lockfile) — updates the
   lockfile without installing or downloading.
 - [`tool.uv.environments` and `required-environments`](../concepts/projects/config.md) — tell uv
   which platforms a lockfile must cover.

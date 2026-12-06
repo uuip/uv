@@ -14,37 +14,40 @@ use uuid::Uuid;
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClient, RegistryClientBuilder};
 use uv_configuration::{
-    ActiveEnvironment, Concurrency, DependencyGroups, ExtrasSpecification, InstallOptions,
-    PlatformOs, PyImpl, TargetTriple,
+    ActiveEnvironment, Concurrency, DependencyGroups, DependencyGroupsWithDefaults,
+    ExtrasSpecification, InstallOptions, PlatformOs, TargetTriple,
 };
 use uv_distribution_types::{BuiltDist, Dist, RemoteSource, ResolvedDist, SourceDist};
 use uv_extract::hash::Hasher;
 use uv_lock::Lock;
-use uv_normalize::DefaultExtras;
+use uv_normalize::{DefaultExtras, PackageName};
 use uv_platform_tags::Arch;
 use uv_preview::Preview;
 use uv_pypi_types::HashDigest;
 use uv_python_discovery::{ConfigDiscovery, ProjectPythonRequest};
-use uv_python_types::{PythonDownloads, PythonPreference, PythonRequest};
+use uv_python_types::{
+    ImplementationName, PythonArchitecture, PythonDownloadRequest, PythonDownloads,
+    PythonPreference, PythonRequest, VersionRequest,
+};
 use uv_redacted::SafeUrl;
 use uv_settings::PythonInstallMirrors;
 use uv_warnings::warn_user;
-use uv_workspace::{DiscoveryOptions, MemberDiscovery, VirtualProject, WorkspaceCache};
+use uv_workspace::{DiscoveryOptions, MemberDiscovery, WorkspaceCache};
 
 use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_dispatch::UniversalState;
-use uv_environment_operations::install_target::InstallTarget;
+use uv_environment_operations::install_target::{InstallTarget, PackageSelection};
 use uv_environment_operations::{
     ProjectEnvironmentPolicy, ProjectEnvironmentTarget, ProjectInterpreter, detect_conflicts,
     store_credentials_from_target,
 };
-use uv_lock_operations::{LockError, LockMode, LockOperation, LockTarget};
+use uv_lock_operations::{DiscoveredProject, LockError, LockMode, LockOperation, LockTarget};
 use uv_resolve_operations::loggers::DefaultResolveLogger;
 use uv_resolve_operations::{resolution_markers, resolution_tags};
 use uv_settings::{FrozenSource, LockCheck, ResolverSettings};
 
-use crate::download_platform::PlatformSpec;
 use crate::download_reporter::DownloadProjectReporter;
+use uv_configuration::resolve_python_platform;
 
 /// Download the project's pinned dependencies as wheel or sdist files into `output_dir`.
 ///
@@ -62,13 +65,17 @@ pub async fn download(
     extras: ExtrasSpecification,
     groups: DependencyGroups,
     output_dir: PathBuf,
-    platform: PlatformOs,
-    machine: Arch,
+    python_platform: Option<TargetTriple>,
+    platform: Option<PlatformOs>,
+    machine: Option<Arch>,
     glibc: Option<(u16, u16)>,
-    implementation: PyImpl,
+    implementation: Option<ImplementationName>,
+    all_packages: bool,
+    package: Vec<PackageName>,
     python: Option<String>,
     install_mirrors: PythonInstallMirrors,
     python_preference: PythonPreference,
+    python_arch: Option<PythonArchitecture>,
     python_downloads: PythonDownloads,
     settings: ResolverSettings,
     client_builder: BaseClientBuilder<'_>,
@@ -78,76 +85,152 @@ pub async fn download(
     workspace_cache: &WorkspaceCache,
     printer: Printer,
     preview: Preview,
+    allow_preview_downgrade: bool,
 ) -> Result<ExitStatus> {
-    // 1. Build PlatformSpec -> TargetTriple for the requested target platform. Host
-    //    defaults for platform/machine are already filled in by `DownloadSettings::resolve`.
-    let spec = PlatformSpec::new(platform, machine, glibc, implementation)
-        .map_err(|e| anyhow::anyhow!(e))?;
-    let target_triple: TargetTriple = spec.to_target_triple().map_err(|e| anyhow::anyhow!(e))?;
-
-    // 2. Discover the project workspace (no venv creation).
-    let project = if frozen.is_some() {
-        VirtualProject::discover(
-            project_dir,
-            &DiscoveryOptions {
-                members: MemberDiscovery::None,
-                ..DiscoveryOptions::default()
+    let python_platform = resolve_python_platform(python_platform, platform, machine, glibc, None)
+        .map_err(anyhow::Error::msg)?;
+    let selected_package = match package.as_slice() {
+        [name] if frozen.is_none() => Some(name),
+        _ => None,
+    };
+    let source = DiscoveredProject::discover(
+        project_dir,
+        &DiscoveryOptions {
+            members: if frozen.is_some() {
+                MemberDiscovery::Existing
+            } else {
+                MemberDiscovery::All
             },
-            cache,
-            workspace_cache,
-        )
-        .await?
-    } else {
-        VirtualProject::discover(
-            project_dir,
-            &DiscoveryOptions::default(),
-            cache,
-            workspace_cache,
-        )
-        .await?
+            ..DiscoveryOptions::default()
+        },
+        selected_package,
+        frozen,
+        preview,
+        cache,
+        workspace_cache,
+    )
+    .await?;
+    let project_name = match &source {
+        DiscoveredProject::Manifest(project) => {
+            if frozen.is_none() {
+                for name in &package {
+                    if !project.workspace().packages().contains_key(name) {
+                        bail!("Package {name} not found in workspace");
+                    }
+                }
+            }
+            project.project_name().cloned()
+        }
+        DiscoveredProject::Lockfile(workspace) => {
+            workspace.validate_packages(&package)?;
+            workspace.current_project(project_dir).cloned()
+        }
     };
-
-    // Compute the default dependency groups and extras for the workspace.
-    let default_groups = project.default_groups()?;
-    let groups = groups.with_defaults(default_groups);
+    let frozen_lock = if let DiscoveredProject::Manifest(project) = &source
+        && let Some(frozen_source) = frozen
+    {
+        Some(
+            LockTarget::from(project.workspace())
+                .read_frozen(frozen_source.into())
+                .await
+                .map_err(UvError::from)?,
+        )
+    } else {
+        None
+    };
+    let selected_project = match package.as_slice() {
+        [name] => Some(name),
+        _ => project_name.as_ref(),
+    };
+    let groups = match &source {
+        DiscoveredProject::Manifest(project) => {
+            let locked_defaults = match (&frozen_lock, package.as_slice()) {
+                (Some(lock), [name]) => lock.member_default_groups(name),
+                _ => None,
+            };
+            groups.with_defaults(match locked_defaults {
+                Some(defaults) => defaults,
+                None => project.default_groups()?,
+            })
+        }
+        DiscoveredProject::Lockfile(workspace) => {
+            workspace.resolve_groups(&groups, selected_project)?
+        }
+    };
     let extras = extras.with_defaults(DefaultExtras::default());
-
-    // Initialize shared state for locking.
-    let state = UniversalState::default();
-
-    // 3. Resolve the interpreter using the selected groups' Python requirements.
-    //    Frozen downloads use the requirements recorded in the lockfile.
-    let lock_target = LockTarget::from(project.workspace());
     let python_request = python.as_deref().map(PythonRequest::parse);
-    let project_python = if let Some(frozen_source) = frozen {
-        let lock = lock_target
-            .read_frozen(frozen_source.into())
-            .await
-            .map_err(UvError::from)?;
-        ProjectPythonRequest::from_requirements(
-            python_request,
-            Some(project.workspace().install_path().as_path()),
-            Some(make_install_target(&project, &lock).python_requirement(&groups)?),
-            project_dir,
-            config_discovery,
-        )
-        .await?
-    } else {
-        ProjectPythonRequest::from_request(
-            python_request,
-            Some(project.workspace()),
-            &groups,
-            project_dir,
-            config_discovery,
-        )
-        .await?
+    let (environment_target, mut project_python) = match &source {
+        DiscoveredProject::Manifest(project) => {
+            let workspace = project.workspace();
+            let project_python = if let Some(lock) = &frozen_lock
+                && lock.member_group_metadata().is_some()
+            {
+                ProjectPythonRequest::from_requirements(
+                    python_request,
+                    Some(workspace.install_path().as_path()),
+                    Some(
+                        make_install_target(
+                            &source,
+                            project_name.as_ref(),
+                            lock,
+                            all_packages,
+                            &package,
+                        )
+                        .python_requirement(&groups)?,
+                    ),
+                    project_dir,
+                    config_discovery,
+                )
+                .await?
+            } else {
+                ProjectPythonRequest::from_request(
+                    python_request,
+                    Some(workspace),
+                    &groups,
+                    project_dir,
+                    config_discovery,
+                )
+                .await?
+            };
+            (ProjectEnvironmentTarget::from(workspace), project_python)
+        }
+        DiscoveredProject::Lockfile(workspace) => {
+            let target = make_install_target(
+                &source,
+                project_name.as_ref(),
+                workspace.lock(),
+                all_packages,
+                &package,
+            );
+            validate_install_target(target, &extras, &groups)?;
+            let project_python = ProjectPythonRequest::from_requirements(
+                python_request,
+                Some(workspace.root()),
+                Some(target.python_requirement(&groups)?),
+                project_dir,
+                config_discovery,
+            )
+            .await?;
+            (
+                ProjectEnvironmentTarget::Lockfile {
+                    root: workspace.root(),
+                    lock: workspace.lock(),
+                },
+                project_python,
+            )
+        }
     };
+    project_python.python_request = with_implementation(
+        project_python.python_request.take(),
+        implementation,
+        python.is_some(),
+    )?;
     let interpreter = ProjectInterpreter::discover(
-        ProjectEnvironmentTarget::from(project.workspace()),
+        environment_target,
         project_python,
         &client_builder,
         python_preference,
-        None,
+        python_arch,
         python_downloads,
         &install_mirrors,
         ProjectEnvironmentPolicy::Optional,
@@ -157,49 +240,77 @@ pub async fn download(
     )
     .await?
     .into_interpreter();
-
-    // 4. Determine lock mode from `--locked` / `--frozen` / default write.
-    let mode = if let Some(frozen_source) = frozen {
-        LockMode::Frozen(frozen_source.into())
-    } else if let LockCheck::Enabled(lock_check_source) = lock_check {
-        LockMode::Locked(&interpreter, lock_check_source)
-    } else {
-        LockMode::Write(&interpreter)
-    };
-
-    // 5. Execute the lock operation (resolve / read the lockfile).
-    let outcome = match Box::pin(
-        LockOperation::new(
-            mode,
-            &settings,
-            &client_builder,
-            &state,
-            Box::new(DefaultResolveLogger),
-            &concurrency,
-            cache,
-            workspace_cache,
-            printer,
-            preview,
-        )
-        .execute(lock_target),
-    )
-    .await
+    if let Some(implementation) = implementation
+        && !interpreter.matches_implementation(implementation)
     {
-        Ok(result) => result,
-        Err(err @ LockError::LockMismatch { .. }) => {
-            writeln!(printer.stderr(), "{}", err.to_string().bold())?;
-            return Ok(ExitStatus::Failure);
-        }
-        Err(err) => return Err(UvError::from(err).into()),
+        bail!("The selected interpreter does not match --implementation {implementation}");
+    }
+    let python_platform = if python_platform.is_some() {
+        python_platform
+    } else {
+        resolve_python_platform(None, platform, machine, glibc, Some(interpreter.platform()))
+            .map_err(anyhow::Error::msg)?
     };
 
-    let lock = outcome.lock();
+    let resolved_lock;
+    let lock = match &source {
+        DiscoveredProject::Lockfile(workspace) => workspace.lock(),
+        DiscoveredProject::Manifest(project) => {
+            resolved_lock = if let Some(lock) = frozen_lock {
+                lock
+            } else {
+                let state = UniversalState::default();
+                let mode = if let LockCheck::Enabled(source) = lock_check {
+                    LockMode::Locked(&interpreter, source)
+                } else {
+                    LockMode::Write(&interpreter)
+                };
+                match Box::pin(
+                    LockOperation::new(
+                        mode,
+                        &settings,
+                        &client_builder,
+                        &state,
+                        Box::new(DefaultResolveLogger),
+                        &concurrency,
+                        cache,
+                        workspace_cache,
+                        printer,
+                        preview,
+                    )
+                    .with_preview_downgrade(allow_preview_downgrade)
+                    .execute(LockTarget::from(project.workspace())),
+                )
+                .await
+                {
+                    Ok(result) => result.into_lock(),
+                    Err(err @ LockError::LockMismatch { .. }) => {
+                        writeln!(printer.stderr(), "{}", err.to_string().bold())?;
+                        return Ok(ExitStatus::Failure);
+                    }
+                    Err(err) => return Err(UvError::from(err).into()),
+                }
+            };
+            &resolved_lock
+        }
+    };
 
-    // 6. Compute marker environment and tags for the target platform.
-    let marker_env = resolution_markers(None, Some(&target_triple), &interpreter);
-    let tags = resolution_tags(None, Some(&target_triple), &interpreter)?;
+    if !lock
+        .requires_python()
+        .contains(interpreter.python_version())
+    {
+        bail!(
+            "Python {} does not satisfy the lockfile's Python requirement: {}",
+            interpreter.python_version(),
+            lock.requires_python(),
+        );
+    }
 
-    // 7. Validate the target platform against the lock's supported environments.
+    // Compute marker environment and tags for the target platform.
+    let marker_env = resolution_markers(None, python_platform.as_ref(), &interpreter);
+    let tags = resolution_tags(None, python_platform.as_ref(), &interpreter)?;
+
+    // Validate the target platform against the lock's supported environments.
     let environments = lock.supported_environments();
     if !environments.is_empty()
         && !environments
@@ -212,17 +323,15 @@ pub async fn download(
         );
     }
 
-    // Build an InstallTarget covering the full workspace so all packages are included.
-    let install_target = make_install_target(&project, lock);
+    // Apply the same selection to validation and artifact resolution.
+    let install_target =
+        make_install_target(&source, project_name.as_ref(), lock, all_packages, &package);
 
-    // Validate extras, groups, and conflict sets before materializing — mirrors `uv sync` /
-    // `uv export` so a typo'd `--extra foo` or a configured conflict fails loudly here
-    // instead of silently producing an empty or invalid wheelhouse.
-    detect_conflicts(&install_target, &extras, &groups)?;
-    install_target.validate_extras(&extras)?;
-    install_target.validate_groups(&groups)?;
+    if matches!(source, DiscoveredProject::Manifest(_)) {
+        validate_install_target(install_target, &extras, &groups)?;
+    }
 
-    // 8. Convert the lock to a Resolution for the target platform.
+    // Convert the lock to a Resolution for the target platform.
     let install_options = InstallOptions::default();
     let resolution = install_target.to_resolution(
         &marker_env,
@@ -233,7 +342,7 @@ pub async fn download(
         &install_options,
     )?;
 
-    // 9. Build the artifact download client.
+    // Build the artifact download client.
     let index_locations = &settings.index_locations;
     let index_strategy = settings.index_strategy;
     let keyring_provider = settings.keyring_provider;
@@ -262,12 +371,7 @@ pub async fn download(
     let reporter = Arc::new(DownloadProjectReporter::new(printer));
 
     let mut report = DownloadReport::default();
-    let root_name = project
-        .workspace()
-        .pyproject_toml()
-        .project
-        .as_ref()
-        .map(|p| &p.name);
+    let root_name = selected_project;
     let semaphore = concurrency.downloads_semaphore.clone();
     let mut tasks: JoinSet<Result<MaterializeOutcome>> = JoinSet::new();
 
@@ -414,20 +518,109 @@ pub async fn download(
     Ok(ExitStatus::Success)
 }
 
-/// Build an [`InstallTarget`] for the download command.
-///
-/// Always targets the full workspace for [`VirtualProject::Project`] (equivalent
-/// to `uv sync --all-packages`) because a wheelhouse is typically populated
-/// across all members.
-fn make_install_target<'a>(project: &'a VirtualProject, lock: &'a Lock) -> InstallTarget<'a> {
-    match project {
-        VirtualProject::Project(p) => InstallTarget::Workspace {
-            workspace: p.workspace(),
-            project_name: Some(p.project_name()),
+/// Select dependencies using the shared workspace package selection rules.
+fn make_install_target<'a>(
+    source: &'a DiscoveredProject,
+    project_name: Option<&'a PackageName>,
+    lock: &'a Lock,
+    all_packages: bool,
+    package: &'a [PackageName],
+) -> InstallTarget<'a> {
+    let selection = PackageSelection::from_args(all_packages, package, project_name);
+    match source {
+        DiscoveredProject::Manifest(project) => {
+            InstallTarget::from_project(project, lock, selection)
+        }
+        DiscoveredProject::Lockfile(workspace) => InstallTarget::Lockfile {
+            root: workspace.root(),
+            project_name,
+            selection,
             lock,
         },
-        VirtualProject::NonProject(workspace) => {
-            InstallTarget::NonProjectWorkspace { workspace, lock }
+    }
+}
+
+fn validate_install_target(
+    target: InstallTarget<'_>,
+    extras: &ExtrasSpecification,
+    groups: &DependencyGroupsWithDefaults,
+) -> Result<()> {
+    target.validate_extras(extras)?;
+    target.validate_groups(groups)?;
+    detect_conflicts(&target, extras, groups)?;
+    Ok(())
+}
+
+/// Combine implementation selection with explicit requests and project version files.
+fn with_implementation(
+    request: Option<PythonRequest>,
+    implementation: Option<ImplementationName>,
+    explicit_python: bool,
+) -> Result<Option<PythonRequest>> {
+    let Some(implementation) = implementation else {
+        return Ok(request);
+    };
+    let request = request.unwrap_or_default();
+    if explicit_python && let Some(mut normalized) = PythonDownloadRequest::from_request(&request) {
+        // The short Pyodide spelling must retain its explicit implementation constraint.
+        if let PythonRequest::Implementation(selected)
+        | PythonRequest::ImplementationVersion(selected, _) = &request
+        {
+            normalized.implementation = Some(*selected);
+        }
+        if !supports_implementation(&normalized, implementation) {
+            bail!("Python request conflicts with --implementation {implementation}");
+        }
+    }
+    let request = match request {
+        PythonRequest::Default => PythonRequest::Implementation(implementation),
+        PythonRequest::Any => {
+            PythonRequest::ImplementationVersion(implementation, VersionRequest::Any)
+        }
+        PythonRequest::Version(version) => {
+            PythonRequest::ImplementationVersion(implementation, version)
+        }
+        PythonRequest::Implementation(_) => PythonRequest::Implementation(implementation),
+        PythonRequest::ImplementationVersion(_, version) => {
+            PythonRequest::ImplementationVersion(implementation, version)
+        }
+        PythonRequest::Key(request) => {
+            let request = if implementation == ImplementationName::Pyodide {
+                request.with_implementation(ImplementationName::CPython)
+            } else {
+                request
+            };
+            PythonRequest::Key(request.with_implementation(implementation))
+        }
+        request @ (PythonRequest::File(_)
+        | PythonRequest::Directory(_)
+        | PythonRequest::ExecutableName(_)) => request,
+    };
+    Ok(Some(request))
+}
+
+fn supports_implementation(
+    request: &PythonDownloadRequest,
+    implementation: ImplementationName,
+) -> bool {
+    match implementation {
+        ImplementationName::Pyodide => {
+            let pyodide =
+                PythonDownloadRequest::default().with_implementation(ImplementationName::Pyodide);
+            request.implementation.is_none_or(|selected| {
+                (selected == ImplementationName::CPython
+                    && request.os.is_some_and(|os| os.is_emscripten()))
+                    || selected == ImplementationName::Pyodide
+            }) && request.os.is_none_or(|os| Some(os) == pyodide.os)
+                && request.arch.is_none_or(|arch| Some(arch) == pyodide.arch)
+                && request.libc.is_none_or(|libc| Some(libc) == pyodide.libc)
+        }
+        ImplementationName::CPython | ImplementationName::PyPy | ImplementationName::GraalPy => {
+            request
+                .implementation
+                .is_none_or(|selected| selected == implementation)
+                && (implementation == ImplementationName::CPython
+                    || request.os.is_none_or(|os| !os.is_emscripten()))
         }
     }
 }
@@ -685,7 +878,116 @@ fn copy_or_link(src: &Path, dst: &Path) -> Result<MaterializeOutcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_artifact_filename;
+    use super::{sanitize_artifact_filename, with_implementation};
+    use uv_python_types::{ImplementationName, PythonRequest, VersionRequest};
+
+    #[test]
+    fn implementation_keeps_any_variant() -> anyhow::Result<()> {
+        assert_eq!(
+            with_implementation(
+                Some(PythonRequest::Any),
+                Some(ImplementationName::CPython),
+                true
+            )?,
+            Some(PythonRequest::ImplementationVersion(
+                ImplementationName::CPython,
+                VersionRequest::Any
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pyodide_accepts_cpython_emscripten_key() -> anyhow::Result<()> {
+        let key = PythonRequest::parse("cpython-3.13.2-emscripten-wasm32-musl");
+        assert_eq!(
+            with_implementation(Some(key.clone()), Some(ImplementationName::Pyodide), true)?,
+            Some(key)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pyodide_rejects_explicit_native_platform_key() {
+        assert!(
+            with_implementation(
+                Some(PythonRequest::parse("any-3.13.2-linux-x86_64-gnu")),
+                Some(ImplementationName::Pyodide),
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pyodide_overrides_pinned_key_implementation() -> anyhow::Result<()> {
+        let request = with_implementation(
+            Some(PythonRequest::parse("pypy-3.13.2-any-any-any")),
+            Some(ImplementationName::Pyodide),
+            false,
+        )?;
+        assert_eq!(
+            request,
+            Some(PythonRequest::parse(
+                "cpython-3.13.2-emscripten-wasm32-musl"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pyodide_rejects_explicit_cpython_version_in_both_forms() {
+        assert!(
+            with_implementation(
+                Some(PythonRequest::parse("cpython3.13.2")),
+                Some(ImplementationName::Pyodide),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            with_implementation(
+                Some(PythonRequest::parse("cpython-3.13.2-any-any-any")),
+                Some(ImplementationName::Pyodide),
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn implementation_keeps_version() -> anyhow::Result<()> {
+        assert_eq!(
+            with_implementation(
+                Some(PythonRequest::parse("3.12")),
+                Some(ImplementationName::CPython),
+                true
+            )?,
+            Some(PythonRequest::parse("cpython3.12"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn implementation_overrides_version_file_implementation() -> anyhow::Result<()> {
+        assert_eq!(
+            with_implementation(
+                Some(PythonRequest::parse("pypy3.12")),
+                Some(ImplementationName::CPython),
+                false
+            )?,
+            Some(PythonRequest::parse("cpython3.12"))
+        );
+        assert!(
+            with_implementation(
+                Some(PythonRequest::parse("pypy3.12")),
+                Some(ImplementationName::CPython),
+                true,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn sanitize_accepts_normal_filenames() {

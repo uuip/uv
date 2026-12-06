@@ -1,12 +1,17 @@
 use std::path::PathBuf;
 
 use crate::{
-    DownloadArgs, Maybe,
+    DownloadArgs, Maybe, ProjectDependencyGroupsArgs,
     options::{flag, resolve_flag_pair},
 };
 use uv_cache::Refresh;
-use uv_configuration::{DependencyGroups, DevMode, ExtrasSpecification, PlatformOs, PyImpl};
+use uv_configuration::{
+    DependencyGroups, DevMode, ExtrasSpecification, PlatformOs, TargetTriple, parse_glibc,
+    parse_machine, validate_python_platform,
+};
+use uv_normalize::PackageName;
 use uv_platform_tags::Arch;
+use uv_python_types::ImplementationName;
 use uv_settings::{EnvironmentOptions, FilesystemOptions, PythonInstallMirrors};
 
 use super::{
@@ -22,10 +27,13 @@ pub struct DownloadSettings {
     pub extras: ExtrasSpecification,
     pub groups: DependencyGroups,
     pub output_dir: PathBuf,
-    pub platform: PlatformOs,
-    pub machine: Arch,
+    pub python_platform: Option<TargetTriple>,
+    pub platform: Option<PlatformOs>,
+    pub machine: Option<Arch>,
     pub glibc: Option<(u16, u16)>,
-    pub implementation: PyImpl,
+    pub implementation: Option<ImplementationName>,
+    pub all_packages: bool,
+    pub package: Vec<PackageName>,
     pub python: Option<String>,
     pub install_mirrors: PythonInstallMirrors,
     pub settings: ResolverSettings,
@@ -44,26 +52,58 @@ impl DownloadSettings {
             all_extras,
             no_extra,
             no_all_extras,
-            dev,
-            no_dev,
-            only_dev,
-            group,
-            no_group,
-            no_default_groups,
-            only_group,
-            all_groups,
+            dependency_groups:
+                ProjectDependencyGroupsArgs {
+                    dev,
+                    no_dev,
+                    only_dev,
+                    group,
+                    no_group,
+                    no_default_groups,
+                    only_group,
+                    all_groups,
+                },
             locked,
             frozen,
             resolver,
             build,
             refresh,
             python,
+            python_platform,
             platform,
             machine,
             glibc,
             implementation,
+            all_packages,
+            package,
             output_dir,
         } = args;
+
+        // An explicit target supersedes the convenience flags, including their value validation.
+        let (platform, machine, glibc) = if python_platform.is_some() {
+            (None, None, None)
+        } else {
+            (
+                platform
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|error| anyhow::anyhow!("invalid --platform: {error}"))?,
+                machine
+                    .as_deref()
+                    .map(parse_machine)
+                    .transpose()
+                    .map_err(|error| anyhow::anyhow!("invalid --machine: {error}"))?,
+                glibc
+                    .as_deref()
+                    .map(parse_glibc)
+                    .transpose()
+                    .map_err(|error| anyhow::anyhow!("invalid --glibc: {error}"))?,
+            )
+        };
+
+        let python_platform = validate_python_platform(python_platform, platform, machine, glibc)
+            .map_err(anyhow::Error::msg)?;
 
         let filesystem_install_mirrors = filesystem
             .clone()
@@ -109,18 +149,11 @@ impl DownloadSettings {
                 all_groups,
             ),
             output_dir,
-            platform: platform.or_else(host_platform_os).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unsupported host platform `{}`; specify --platform for cross-platform downloads",
-                    std::env::consts::OS
-                )
-            })?,
-            machine: machine.or_else(host_platform_machine).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unsupported host machine `{}`; specify --machine for cross-platform downloads",
-                    std::env::consts::ARCH
-                )
-            })?,
+            python_platform,
+            platform,
+            machine,
+            all_packages,
+            package,
             glibc,
             implementation,
             python: python.and_then(Maybe::into_option),
@@ -130,22 +163,5 @@ impl DownloadSettings {
                 .install_mirrors
                 .combine(filesystem_install_mirrors),
         })
-    }
-}
-
-fn host_platform_os() -> Option<PlatformOs> {
-    match std::env::consts::OS {
-        "linux" => Some(PlatformOs::Linux),
-        "windows" => Some(PlatformOs::Windows),
-        "macos" => Some(PlatformOs::Macos),
-        _ => None,
-    }
-}
-
-fn host_platform_machine() -> Option<Arch> {
-    match std::env::consts::ARCH {
-        "x86_64" => Some(Arch::X86_64),
-        "aarch64" => Some(Arch::Aarch64),
-        _ => None,
     }
 }

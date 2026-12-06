@@ -42,7 +42,9 @@ pub use tool_run::*;
 
 mod platform_spec;
 
-pub use platform_spec::{PlatformOs, PyImpl, parse_glibc, parse_machine};
+#[cfg(feature = "clap")]
+pub use platform_spec::validate_python_platform;
+pub use platform_spec::{PlatformOs, parse_glibc, parse_machine, resolve_python_platform};
 pub use trusted_host::*;
 pub use trusted_publishing::*;
 pub use vcs::*;
