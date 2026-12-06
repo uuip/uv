@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -5,6 +6,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use futures::StreamExt;
 use owo_colors::OwoColorize;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -12,13 +14,16 @@ use tracing::warn;
 use uuid::Uuid;
 
 use uv_cache::Cache;
-use uv_client::{BaseClientBuilder, RegistryClient, RegistryClientBuilder};
+use uv_client::{BaseClientBuilder, RegistryClient, RegistryClientBuilder, RetryState};
 use uv_configuration::{
     ActiveEnvironment, Concurrency, DependencyGroups, DependencyGroupsWithDefaults,
     ExtrasSpecification, InstallOptions, PlatformOs, TargetTriple,
 };
-use uv_distribution_types::{BuiltDist, Dist, RemoteSource, ResolvedDist, SourceDist};
-use uv_extract::hash::Hasher;
+use uv_distribution_types::{
+    BuiltDist, CanonicalFileLocation, Dist, IndexUrl, RemoteSource, Resolution, ResolvedDist,
+    SourceDist,
+};
+use uv_extract::hash::{HashReader, Hasher};
 use uv_lock::Lock;
 use uv_normalize::{DefaultExtras, PackageName};
 use uv_platform_tags::Arch;
@@ -361,125 +366,66 @@ pub async fn download(
         .build()?;
     let client = Arc::new(client);
 
-    // 10. Ensure the output directory exists.
+    let artifacts = prepare_artifacts(&resolution, &output_dir, selected_project)?;
+    let filenames: FxHashSet<_> = artifacts
+        .iter()
+        .map(|artifact| &artifact.filename)
+        .collect();
+
+    // Ensure the output directory exists.
     fs_err::create_dir_all(&output_dir)?;
 
-    // 11. Walk the resolution and spawn per-artifact download tasks onto a JoinSet.
+    // Resolve case-equivalent names using the destination filesystem's rules.
+    let mut folded_filenames = FxHashMap::default();
+    for filename in &filenames {
+        let Some(previous) = folded_filenames.insert(filename.to_lowercase(), filename) else {
+            continue;
+        };
+        let left = output_dir.join(previous);
+        let right = output_dir.join(filename);
+        let collision = if left.is_file() && right.is_file() {
+            let names = fs_err::read_dir(&output_dir)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            !names
+                .iter()
+                .any(|name| name.to_str() == Some(previous.as_str()))
+                || !names
+                    .iter()
+                    .any(|name| name.to_str() == Some(filename.as_str()))
+        } else {
+            let probe = tempfile::tempdir_in(&output_dir)?;
+            fs_err::write(probe.path().join(previous), [])?;
+            probe.path().join(filename).try_exists()?
+        };
+        if collision {
+            bail!("selected artifact filenames collide on the destination filesystem");
+        }
+    }
+
+    // Walk the resolution and spawn per-artifact download tasks onto a JoinSet.
     //     Downloads run in parallel, gated by `concurrency.downloads_semaphore` to mirror
     //     the rate-limiting behaviour of `uv sync`'s preparer. Local copy/link and skip
     //     arms run inline because they don't issue network requests.
     let reporter = Arc::new(DownloadProjectReporter::new(printer));
 
     let mut report = DownloadReport::default();
-    let root_name = selected_project;
     let semaphore = concurrency.downloads_semaphore.clone();
     let mut tasks: JoinSet<Result<MaterializeOutcome>> = JoinSet::new();
 
-    for (resolved, hashes) in resolution.hashes() {
-        let ResolvedDist::Installable { dist, .. } = resolved else {
-            continue;
-        };
-        match dist.as_ref() {
-            Dist::Built(BuiltDist::Registry(built)) => {
-                let wheel = built.best_wheel();
-                let url = if let Some(route) = index_locations.proxy_route_for(&wheel.index) {
-                    route.artifact_url_for_request(&wheel.file.location)?
-                } else {
-                    wheel.file.location.to_url()?
-                };
-                let filename = sanitize_artifact_filename(wheel.file.filename.as_ref())?.to_owned();
-                let dst = output_dir.join(&filename);
-                // Prefer the per-file hashes published on the index; fall back to the
-                // lock-level hashes (both are authoritative for registry wheels).
-                let expected: Vec<HashDigest> = if wheel.file.hashes.is_empty() {
-                    hashes.to_vec()
-                } else {
-                    wheel.file.hashes.to_vec()
-                };
-                spawn_download(
-                    &mut tasks, &client, &semaphore, &reporter, filename, url, dst, expected,
-                );
+    for artifact in artifacts {
+        match &artifact.source {
+            ArtifactSource::Path(path) => {
+                let outcome =
+                    if let Some(outcome) = existing_download_outcome(&artifact.destination)? {
+                        outcome
+                    } else {
+                        copy_or_link(path, &artifact.destination)?
+                    };
+                report.record(outcome);
             }
-            Dist::Built(BuiltDist::DirectUrl(direct)) => {
-                let filename = sanitize_artifact_filename(&direct.filename.to_string())?.to_owned();
-                let dst = output_dir.join(&filename);
-                let url = (*direct.location).clone();
-                let expected: Vec<HashDigest> = hashes.to_vec();
-                spawn_download(
-                    &mut tasks, &client, &semaphore, &reporter, filename, url, dst, expected,
-                );
-            }
-            Dist::Built(BuiltDist::Path(local)) => {
-                let dst = output_dir.join(local.filename.to_string());
-                report.record(copy_or_link(&local.install_path, &dst)?);
-            }
-            Dist::Built(BuiltDist::GitPath(git)) => {
-                warn_user!(
-                    "Skipping git source `{}` (not materialized into --output-dir)",
-                    git.filename.name
-                );
-            }
-            Dist::Source(SourceDist::Registry(source)) => {
-                let url = if let Some(route) = index_locations.proxy_route_for(&source.index) {
-                    route.artifact_url_for_request(&source.file.location)?
-                } else {
-                    source.file.location.to_url()?
-                };
-                let filename =
-                    sanitize_artifact_filename(source.file.filename.as_ref())?.to_owned();
-                let dst = output_dir.join(&filename);
-                let expected: Vec<HashDigest> = if source.file.hashes.is_empty() {
-                    hashes.to_vec()
-                } else {
-                    source.file.hashes.to_vec()
-                };
-                spawn_download(
-                    &mut tasks, &client, &semaphore, &reporter, filename, url, dst, expected,
-                );
-            }
-            Dist::Source(SourceDist::DirectUrl(direct)) => {
-                let raw = direct
-                    .filename()
-                    .ok()
-                    .map(|f: std::borrow::Cow<'_, str>| f.into_owned())
-                    .unwrap_or_else(|| format!("{}.{}", direct.name, direct.ext));
-                let filename = sanitize_artifact_filename(&raw)?.to_owned();
-                let dst = output_dir.join(&filename);
-                let url = (*direct.location).clone();
-                let expected: Vec<HashDigest> = hashes.to_vec();
-                spawn_download(
-                    &mut tasks, &client, &semaphore, &reporter, filename, url, dst, expected,
-                );
-            }
-            Dist::Source(SourceDist::GitDirectory(git)) => {
-                warn_user!(
-                    "Skipping git source `{}` (not materialized into --output-dir)",
-                    git.name
-                );
-            }
-            Dist::Source(SourceDist::GitPath(git)) => {
-                warn_user!(
-                    "Skipping git source `{}` (not materialized into --output-dir)",
-                    git.name
-                );
-            }
-            Dist::Source(SourceDist::Path(path)) => {
-                warn_user!(
-                    "Skipping local path source `{}` (not materialized into --output-dir)",
-                    path.name
-                );
-            }
-            Dist::Source(SourceDist::Directory(dir)) => {
-                // Suppress the warning for the root project and virtual workspace members;
-                // they are expected to be skipped.
-                let is_root = root_name.is_some_and(|n| n == &dir.name);
-                let is_virtual = dir.r#virtual.unwrap_or(false);
-                if !is_root && !is_virtual {
-                    warn_user!(
-                        "Skipping local/editable source `{}` (not materialized into --output-dir)",
-                        dir.name
-                    );
-                }
+            ArtifactSource::Registry { .. } | ArtifactSource::Url(_) => {
+                spawn_download(&mut tasks, &client, &semaphore, &reporter, artifact);
             }
         }
     }
@@ -502,13 +448,13 @@ pub async fn download(
 
     reporter.on_complete();
 
-    // 12. Print a summary. `already_existed` counts artifacts that were present
+    // Print a summary. `already_existed` counts artifacts that were present
     // from a previous run and left untouched; dependencies that cannot be
     // materialized (git, local path, workspace members) surface their own
     // `Skipping ...` warnings above and are not included in either count.
     writeln!(
         printer.stderr(),
-        "Downloaded {} package{} ({} already existed) to {}",
+        "Downloaded {} artifact{} ({} already existed) to {}",
         report.written,
         if report.written == 1 { "" } else { "s" },
         report.already_existed,
@@ -516,6 +462,145 @@ pub async fn download(
     )?;
 
     Ok(ExitStatus::Success)
+}
+
+/// A selected file and its materialization inputs, shared by validation and execution.
+struct DownloadArtifact {
+    filename: String,
+    destination: PathBuf,
+    source: ArtifactSource,
+    hashes: Vec<HashDigest>,
+}
+
+enum ArtifactSource {
+    Registry {
+        index: IndexUrl,
+        location: CanonicalFileLocation,
+    },
+    Url(SafeUrl),
+    Path(PathBuf),
+}
+
+fn prepare_artifacts(
+    resolution: &Resolution,
+    output_dir: &Path,
+    selected_project: Option<&PackageName>,
+) -> Result<Vec<DownloadArtifact>> {
+    let mut filenames = FxHashMap::default();
+    let mut artifacts = Vec::new();
+    for (resolved, locked_hashes) in resolution.hashes() {
+        let ResolvedDist::Installable { dist, .. } = resolved else {
+            continue;
+        };
+        let (filename, source, hashes) = match dist.as_ref() {
+            Dist::Built(BuiltDist::Registry(built)) => {
+                let wheel = built.best_wheel();
+                let hashes = if wheel.file.hashes.is_empty() {
+                    locked_hashes.to_vec()
+                } else {
+                    wheel.file.hashes.to_vec()
+                };
+                (
+                    wheel.file.filename.to_string(),
+                    ArtifactSource::Registry {
+                        index: wheel.index.clone(),
+                        location: wheel.file.location.clone(),
+                    },
+                    hashes,
+                )
+            }
+            Dist::Source(SourceDist::Registry(source)) => {
+                let hashes = if source.file.hashes.is_empty() {
+                    locked_hashes.to_vec()
+                } else {
+                    source.file.hashes.to_vec()
+                };
+                (
+                    source.file.filename.to_string(),
+                    ArtifactSource::Registry {
+                        index: source.index.clone(),
+                        location: source.file.location.clone(),
+                    },
+                    hashes,
+                )
+            }
+            Dist::Built(BuiltDist::DirectUrl(direct)) => (
+                direct.filename.to_string(),
+                ArtifactSource::Url((*direct.location).clone()),
+                locked_hashes.to_vec(),
+            ),
+            Dist::Source(SourceDist::DirectUrl(direct)) => {
+                let filename = direct
+                    .filename()
+                    .map(Cow::into_owned)
+                    .unwrap_or_else(|_| format!("{}.{}", direct.name, direct.ext));
+                (
+                    filename,
+                    ArtifactSource::Url((*direct.location).clone()),
+                    locked_hashes.to_vec(),
+                )
+            }
+            Dist::Built(BuiltDist::Path(local)) => (
+                local.filename.to_string(),
+                ArtifactSource::Path(local.install_path.to_path_buf()),
+                locked_hashes.to_vec(),
+            ),
+            Dist::Built(BuiltDist::GitPath(git)) => {
+                warn_user!(
+                    "Skipping git source `{}` (not materialized into --output-dir)",
+                    git.filename.name
+                );
+                continue;
+            }
+            Dist::Source(SourceDist::GitDirectory(git)) => {
+                warn_user!(
+                    "Skipping git source `{}` (not materialized into --output-dir)",
+                    git.name
+                );
+                continue;
+            }
+            Dist::Source(SourceDist::GitPath(git)) => {
+                warn_user!(
+                    "Skipping git source `{}` (not materialized into --output-dir)",
+                    git.name
+                );
+                continue;
+            }
+            Dist::Source(SourceDist::Path(path)) => {
+                warn_user!(
+                    "Skipping local path source `{}` (not materialized into --output-dir)",
+                    path.name
+                );
+                continue;
+            }
+            Dist::Source(SourceDist::Directory(dir)) => {
+                if selected_project.is_none_or(|name| name != &dir.name)
+                    && !dir.r#virtual.unwrap_or(false)
+                {
+                    warn_user!(
+                        "Skipping local/editable source `{}` (not materialized into --output-dir)",
+                        dir.name
+                    );
+                }
+                continue;
+            }
+        };
+        let filename = sanitize_artifact_filename(&filename)?.to_owned();
+        if let Some(previous) = filenames.get(&filename) {
+            if !locked_hashes.is_empty() && previous == &locked_hashes {
+                continue;
+            }
+            bail!("multiple selected artifacts have the same output filename: `{filename}`");
+        }
+        filenames.insert(filename.clone(), locked_hashes);
+        artifacts.push(DownloadArtifact {
+            destination: output_dir.join(&filename),
+            filename,
+            source,
+            hashes,
+        });
+    }
+    Ok(artifacts)
 }
 
 /// Select dependencies using the shared workspace package selection rules.
@@ -649,22 +734,36 @@ impl DownloadReport {
     }
 }
 
+fn registry_artifact_url(
+    client: &RegistryClient,
+    index: &IndexUrl,
+    location: &CanonicalFileLocation,
+) -> Result<SafeUrl> {
+    if let Some(route) = client.index_locations().proxy_route_for(index) {
+        Ok(route.artifact_url_for_request(location)?)
+    } else {
+        Ok(location.to_url()?)
+    }
+}
+
 /// Spawn a streaming download task onto `tasks`, gated by `semaphore`.
-#[expect(clippy::too_many_arguments)]
 fn spawn_download(
     tasks: &mut JoinSet<Result<MaterializeOutcome>>,
     client: &Arc<RegistryClient>,
     semaphore: &Arc<Semaphore>,
     reporter: &Arc<DownloadProjectReporter>,
-    name: String,
-    url: SafeUrl,
-    dst: PathBuf,
-    expected: Vec<HashDigest>,
+    artifact: DownloadArtifact,
 ) {
     let client = Arc::clone(client);
     let semaphore = Arc::clone(semaphore);
     let reporter = Arc::clone(reporter);
     tasks.spawn(async move {
+        let DownloadArtifact {
+            filename: name,
+            destination: dst,
+            source,
+            hashes: expected,
+        } = artifact;
         // `concurrency.downloads_semaphore` is constructed once in `Concurrency::new`
         // and lives for the duration of the command; it is not expected to close.
         // Surface the close as a real error rather than silently bypassing the
@@ -676,11 +775,35 @@ fn spawn_download(
         if let Some(outcome) = existing_download_outcome(&dst)? {
             return Ok(outcome);
         }
+        let url = match source {
+            ArtifactSource::Registry { index, location } => {
+                registry_artifact_url(&client, &index, &location)?
+            }
+            ArtifactSource::Url(url) => url,
+            ArtifactSource::Path(path) => return copy_or_link(&path, &dst),
+        };
         if url.scheme() == "file" {
             let path = url
                 .to_file_path()
                 .map_err(|()| anyhow::anyhow!("invalid file path in artifact URL: {url}"))?;
-            return copy_or_link(&path, &dst);
+            if expected.is_empty() {
+                return copy_or_link(&path, &dst);
+            }
+            let partial = PartialFile::new(&dst);
+            let mut hashers: Vec<Hasher> = expected
+                .iter()
+                .map(|hash| Hasher::from(hash.algorithm()))
+                .collect();
+            let source = fs_err::tokio::File::open(&path).await?;
+            let mut reader = HashReader::new(source, &mut hashers);
+            let mut file = fs_err::tokio::File::create(partial.path()).await?;
+            tokio::io::copy(&mut reader, &mut file).await?;
+            file.flush().await?;
+            drop(file);
+            drop(reader);
+            verify_download_hashes(&url, &expected, hashers)?;
+            fs_err::rename(partial.path(), &dst)?;
+            return Ok(MaterializeOutcome::Written);
         }
         let progress_id = reporter.on_download_start();
         let outcome =
@@ -691,16 +814,15 @@ fn spawn_download(
 
 /// RAII guard over a `.partial-<nonce>` file.
 ///
-/// Removes the partial file when dropped — including when a spawned task is
-/// cancelled mid-download via `JoinSet::abort_all()`. Without this guard, an
-/// aborted task leaves its partial behind because the explicit cleanup branches
-/// in `download_to` never run once the future is dropped at an `.await` point.
-///
-/// After a successful rename the partial path no longer exists, so the drop-time
-/// `remove_file` call is a harmless no-op.
+/// Removes incomplete output on failure or async cancellation. After a successful
+/// rename, the partial path no longer exists and cleanup is a no-op.
 struct PartialFile(PathBuf);
 
 impl PartialFile {
+    fn new(dst: &Path) -> Self {
+        Self(dst.with_file_name(format!(".partial-{}", Uuid::new_v4().as_simple())))
+    }
+
     fn path(&self) -> &Path {
         &self.0
     }
@@ -728,56 +850,92 @@ async fn download_to(
     dst: &Path,
     expected_hashes: &[HashDigest],
 ) -> Result<MaterializeOutcome> {
-    let partial =
-        PartialFile(dst.with_extension(format!("partial-{}", Uuid::new_v4().as_simple())));
+    let mut retry_state = RetryState::start(
+        client.cached_client().uncached().retry_policy(),
+        url.clone(),
+    );
+    'download: loop {
+        let partial = PartialFile::new(dst);
 
-    let response = client
-        .uncached_client(&url)
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|err| anyhow::anyhow!("failed to fetch `{url}`: {err}"))?;
+        let response = retry_state
+            .send(client.uncached_client(&url).get(url.clone()))
+            .await
+            .map_err(|err| anyhow::anyhow!("failed to fetch `{url}`: {err}"))?;
 
-    let status = response.status();
-    if !status.is_success() {
-        bail!("failed to fetch `{url}`: HTTP {status}");
-    }
-
-    // Open the per-artifact progress bar once the server commits to a `Content-Length`
-    // (missing for chunked/compressed responses leaves a spinner).
-    let size = response.content_length();
-    reporter.on_download_response(progress_id, name, size);
-
-    let mut hashers: Vec<Hasher> = expected_hashes
-        .iter()
-        .map(|hash| Hasher::from(hash.algorithm()))
-        .collect();
-
-    let mut file = fs_err::tokio::File::create(partial.path())
-        .await
-        .map_err(|err| anyhow::anyhow!("failed to create `{}`: {err}", partial.path().display()))?;
-
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|err| anyhow::anyhow!("failed to read body of `{url}`: {err}"))?;
-        for hasher in &mut hashers {
-            hasher.update(&chunk);
+        let status = response.status();
+        if status.as_u16() != 200 {
+            bail!("failed to fetch `{url}`: HTTP {status}");
         }
-        file.write_all(&chunk).await.map_err(|err| {
-            anyhow::anyhow!("failed to write `{}`: {err}", partial.path().display())
+
+        // Each attempt starts with an empty file, fresh hashes, and a new progress bar.
+        let size = response.content_length();
+        reporter.on_download_response(progress_id, name.clone(), size);
+
+        let mut hashers: Vec<Hasher> = expected_hashes
+            .iter()
+            .map(|hash| Hasher::from(hash.algorithm()))
+            .collect();
+
+        let mut file = fs_err::tokio::File::create(partial.path())
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!("failed to create `{}`: {err}", partial.path().display())
+            })?;
+
+        let mut downloaded = 0;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    if let Some(backoff) = retry_state.should_retry(&err, 0) {
+                        drop(stream);
+                        drop(file);
+                        drop(partial);
+                        reporter.on_download_complete(progress_id);
+                        retry_state.sleep_backoff(backoff).await;
+                        continue 'download;
+                    }
+                    return Err(anyhow::anyhow!("failed to read body of `{url}`: {err}"));
+                }
+            };
+            for hasher in &mut hashers {
+                hasher.update(&chunk);
+            }
+            file.write_all(&chunk).await.map_err(|err| {
+                anyhow::anyhow!("failed to write `{}`: {err}", partial.path().display())
+            })?;
+            reporter.on_download_progress(progress_id, chunk.len() as u64);
+            downloaded += chunk.len() as u64;
+        }
+
+        file.flush().await.map_err(|err| {
+            anyhow::anyhow!("failed to flush `{}`: {err}", partial.path().display())
         })?;
-        reporter.on_download_progress(progress_id, chunk.len() as u64);
+        drop(file);
+
+        // Verify hashes before renaming.
+        verify_download_hashes(&url, expected_hashes, hashers)?;
+
+        if downloaded == 0 {
+            bail!("empty artifact from `{url}`");
+        }
+        fs_err::rename(partial.path(), dst)
+            .map_err(|err| anyhow::anyhow!("failed to finalize `{}`: {err}", dst.display()))?;
+
+        reporter.on_download_complete(progress_id);
+
+        return Ok(MaterializeOutcome::Written);
     }
+}
 
-    file.flush()
-        .await
-        .map_err(|err| anyhow::anyhow!("failed to flush `{}`: {err}", partial.path().display()))?;
-    drop(file);
-
-    // Verify hashes before renaming.
-    for (expected, hasher) in expected_hashes.iter().zip(hashers) {
-        let actual: uv_pypi_types::HashDigest = hasher.into();
+fn verify_download_hashes(
+    url: &SafeUrl,
+    expected: &[HashDigest],
+    hashers: Vec<Hasher>,
+) -> Result<()> {
+    for (expected, hasher) in expected.iter().zip(hashers) {
+        let actual: HashDigest = hasher.into();
         if actual.digest() != expected.digest() {
             bail!(
                 "hash mismatch for `{url}`:\n  expected {}: {}\n  actual   {}: {}",
@@ -788,13 +946,7 @@ async fn download_to(
             );
         }
     }
-
-    fs_err::rename(partial.path(), dst)
-        .map_err(|err| anyhow::anyhow!("failed to finalize `{}`: {err}", dst.display()))?;
-
-    reporter.on_download_complete(progress_id);
-
-    Ok(MaterializeOutcome::Written)
+    Ok(())
 }
 
 /// Return an existing artifact outcome before creating any download progress.
@@ -839,31 +991,18 @@ fn sanitize_artifact_filename(raw: &str) -> Result<&str> {
 ///
 /// `hard_link` is atomic; the `fs_err::copy` fallback writes through a
 /// `.partial-<uuid>` sibling and renames on success so an interrupted copy
-/// never leaves a half-written file at `dst`. Together with that invariant a
-/// regular file at `dst` is treated as already-materialized without rehashing.
+/// never leaves a half-written file at `dst`. Callers skip existing files and
+/// reject other destination entries before calling this function.
 fn copy_or_link(src: &Path, dst: &Path) -> Result<MaterializeOutcome> {
-    match fs_err::symlink_metadata(dst) {
-        Ok(metadata) if metadata.is_file() => {
-            return Ok(MaterializeOutcome::AlreadyExisted);
-        }
-        Ok(_) => bail!(
-            "refusing to overwrite non-file entry at `{}`",
-            dst.display()
-        ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(anyhow::anyhow!("failed to stat `{}`: {err}", dst.display()));
-        }
-    }
-    if let Err(_link_err) = fs_err::hard_link(src, dst) {
+    let src = fs_err::canonicalize(src)?;
+    if let Err(_link_err) = fs_err::hard_link(&src, dst) {
         warn!(
             "hard_link {} -> {} failed; copying instead",
             src.display(),
             dst.display()
         );
-        let partial =
-            PartialFile(dst.with_extension(format!("partial-{}", Uuid::new_v4().as_simple())));
-        fs_err::copy(src, partial.path()).map_err(|copy_err| {
+        let partial = PartialFile::new(dst);
+        fs_err::copy(&src, partial.path()).map_err(|copy_err| {
             anyhow::anyhow!(
                 "failed to copy `{}` to `{}`: {copy_err}",
                 src.display(),

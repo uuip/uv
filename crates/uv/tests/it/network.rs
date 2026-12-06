@@ -199,7 +199,7 @@ async fn mixed_error_server() -> (MockServer, String) {
 type StreamingResponse = hyper::Response<BoxBody<Bytes, Infallible>>;
 
 /// Emit some bytes, then wait before ending the response body.
-fn delayed_body(bytes: Bytes, delay: Duration) -> BoxBody<Bytes, Infallible> {
+pub(super) fn delayed_body(bytes: Bytes, delay: Duration) -> BoxBody<Bytes, Infallible> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
         let _ = tx.send(Ok(Frame::data(bytes))).await;
@@ -218,7 +218,7 @@ fn time_out_response(
 
 /// Run a streaming HTTP server on its own runtime so test subprocesses cannot starve it.
 /// Dropping the guard shuts down the runtime and all connection tasks.
-fn streaming_server<F>(handler: F) -> (String, impl Drop)
+pub(super) fn streaming_server<F>(handler: F) -> (String, impl Drop)
 where
     F: Fn(hyper::Request<hyper::body::Incoming>) -> Result<StreamingResponse, http::Error>
         + Send

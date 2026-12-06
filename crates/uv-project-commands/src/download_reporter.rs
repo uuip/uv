@@ -1,7 +1,6 @@
 use std::env;
 use std::fmt::Write;
-use std::sync::LazyLock;
-use std::sync::{Arc, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle};
@@ -19,8 +18,7 @@ static HAS_UV_INTERNAL__TEST_NO_CLI_PROGRESS: LazyLock<bool> =
 
 /// Format bytes as MiB for progress templates.
 ///
-/// Done via integer arithmetic so the byte counters never lose precision and clippy stays
-/// quiet about `u64 as f64`.
+/// Integer arithmetic keeps byte counters precise without floating-point rounding.
 fn write_mib(w: &mut dyn Write, bytes: u64) -> std::fmt::Result {
     const MIB: u64 = 1024 * 1024;
     let whole = bytes / MIB;
@@ -45,7 +43,7 @@ pub(crate) struct DownloadProjectReporter {
 #[derive(Debug)]
 struct DownloadMulti {
     multi_progress: MultiProgress,
-    state: Arc<Mutex<DownloadBarState>>,
+    state: Mutex<DownloadBarState>,
 }
 
 #[derive(Debug, Default)]
@@ -66,7 +64,7 @@ impl DownloadProjectReporter {
         } else {
             Some(DownloadMulti {
                 multi_progress,
-                state: Arc::default(),
+                state: Mutex::default(),
             })
         };
 
@@ -122,10 +120,8 @@ impl DownloadProjectReporter {
             // Two-line template:
             //   line 1: full filename (truncated by `wide_msg` if wider than the terminal).
             //   line 2: bar + binary bytes counters.
-            // Keeping filename and bar on separate lines avoids the wrap corruption that
-            // happened when a long wheel filename + 30-char bar exceeded the terminal width.
-            // `{wide_bar}` fills the remaining terminal width instead of a fixed 40 chars,
-            // so narrow terminals (<60 col) don't re-wrap the bar onto a third line.
+            // Separate lines and an adaptive bar width prevent long filenames from
+            // wrapping the bar onto an extra line in narrow terminals.
             progress.set_style(
                 ProgressStyle::with_template(
                     "{wide_msg:.cyan}\n  {wide_bar:.green/dim} {mib_pos}/{mib_len}  ",
@@ -153,9 +149,7 @@ impl DownloadProjectReporter {
             }
             progress.set_message(name);
         } else {
-            // Unknown content-length: use an animated spinner so the user can tell the
-            // download is still in flight. Previously we called `progress.finish()` here,
-            // which left a static "... ...." line that looked frozen.
+            // Animate transfers without a known content length to show they are in flight.
             progress.set_style(
                 ProgressStyle::with_template("  {spinner:.green} {wide_msg:.dim}")
                     .unwrap()
@@ -187,8 +181,8 @@ impl DownloadProjectReporter {
 
     /// Close the per-artifact byte-level bar.
     ///
-    /// Only paired with [`Self::on_download_start`] on the write path; files that are
-    /// already materialized don't open a byte bar, so they must not call this.
+    /// Called when an attempt completes or is discarded before retrying. Existing
+    /// artifacts never open a byte bar.
     pub(crate) fn on_download_complete(&self, id: usize) {
         let Some(multi) = self.multi.as_ref() else {
             return;
@@ -201,10 +195,7 @@ impl DownloadProjectReporter {
 
     /// Drain any sub-bars still registered when the run finishes.
     ///
-    /// Matters when the outer download loop aborts in-flight tasks after a failure: those
-    /// futures are dropped at their `.await` point so `on_download_complete` never runs
-    /// for them, leaving their bars drawn on the terminal until something clears them.
-    /// Draining here guarantees the terminal is clean regardless of success or early abort.
+    /// Aborted tasks cannot close their own progress bars, so the command clears them here.
     pub(crate) fn on_complete(&self) {
         if let Some(multi) = self.multi.as_ref() {
             let (starting, orphans): (_, Vec<_>) = {

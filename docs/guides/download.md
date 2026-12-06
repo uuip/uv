@@ -10,7 +10,7 @@ image in multiple layers, or hand off a frozen artifact set to another environme
 ```console
 $ uv download -o pkgs
 Resolved 25 packages in 142ms
-Downloaded 25 packages (0 already existed) to pkgs
+Downloaded 25 artifacts (0 already existed) to pkgs
 ```
 
 The command reads `pyproject.toml` and `uv.lock` from the current project. Passing `-o/--output-dir`
@@ -85,15 +85,16 @@ that and require a local interpreter.
 
 ## Output layout
 
-Wheels and sdists land directly under `--output-dir`, one file per distribution, using the original
-distribution filename as published on the index. Re-running against the same directory skips files
+Wheels and sdists land directly under `--output-dir`, using the original
+distribution filename as published on the index. Dependencies sharing one locked archive produce
+one artifact. The summary counts artifact files. Re-running against the same directory skips files
 that already exist:
 
 ```console
 $ uv download -o pkgs
-Downloaded 25 packages (0 already existed) to pkgs
+Downloaded 25 artifacts (0 already existed) to pkgs
 $ uv download -o pkgs
-Downloaded 0 packages (25 already existed) to pkgs
+Downloaded 0 artifacts (25 already existed) to pkgs
 ```
 
 ## Skipped dependencies
@@ -106,8 +107,8 @@ Dependencies that cannot be materialized into a portable artifact are omitted fr
 - `editable = true` dependencies — skipped with a warning.
 - `git` sources — skipped with a warning.
 
-Because the root project is omitted silently, the summary line typically reports one fewer
-`Downloaded` package than `Resolved` (or more, when workspace members are also present).
+The download summary counts materialized artifacts. Resolution counts packages, including skipped
+projects and dependencies sharing one archive, so these totals can differ.
 
 The remaining resolved distributions are downloaded as `.whl` or `.tar.gz` files directly from the
 index, without any extraction or re-archiving. Registry and direct-URL artifacts are streamed
@@ -133,9 +134,10 @@ uv download --frozen -o pkgs
 ```
 
 `--frozen` selects the versions and files from the existing lockfile for the requested target.
-Changing the proxy leaves the lockfile unchanged. Downloads use the proxy's artifact prefix and
-verify the hashes recorded in the lockfile. An unavailable file, an unmapped URL, or a hash mismatch
-fails the download. Requests for a proxied registry artifact stay on the proxy.
+Changing the proxy leaves the lockfile unchanged. For files missing from the output directory,
+uv sends the initial request to the proxy and verifies any hashes recorded in the lockfile.
+An unavailable file, an unmapped URL, or a hash mismatch fails the download. uv follows HTTP
+redirects returned by the proxy, including redirects to another host.
 
 A named custom index also needs its original artifact prefix. An existing index in
 `pyproject.toml` can declare it as follows.
