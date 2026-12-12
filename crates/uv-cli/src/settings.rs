@@ -70,9 +70,10 @@ use crate::{
     VersionArgs, VersionBumpSpec, VersionFormat,
 };
 use crate::{
-    AuthorFrom, BreakSystemPackagesArgs, BuildArgs, BuildOptionsArgs, CheckArgs, ExcludeNewerArgs,
-    ExportArgs, FormatArgs, HashCheckingArgs, PackageExcludeNewerArgs, PublishArgs, PythonDirArgs,
-    RegistryClientArgs, ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
+    AuthorFrom, BreakSystemPackagesArgs, BuildArgs, BuildOptionsArgs, CheckArgs,
+    ConflictCheckedDependencyGroupsArgs, ExcludeNewerArgs, ExportArgs, FormatArgs, HashCheckingArgs,
+    PackageExcludeNewerArgs, PublishArgs, PythonDirArgs, RegistryClientArgs, ResolverArgs,
+    ResolverInstallerArgs, ToolUpgradeArgs,
     options::{
         Flag, FlagSource, IntoPipOptions, SystemPythonArgs, check_conflicts, flag, resolve_flag,
         resolve_flag_pair, resolver_installer_options, resolver_options, upgrade_options,
@@ -1792,17 +1793,7 @@ impl SyncSettings {
             all_extras,
             no_extra,
             no_all_extras,
-            dependency_groups:
-                ProjectDependencyGroupsArgs {
-                    dev,
-                    no_dev,
-                    only_dev,
-                    group,
-                    no_group,
-                    no_default_groups,
-                    only_group,
-                    all_groups,
-                },
+            dependency_groups,
             editable,
             no_editable,
             no_editable_package,
@@ -1856,14 +1847,6 @@ impl SyncSettings {
 
         let (locked, frozen) = resolve_lock_flags(locked, frozen)?;
 
-        let (dev, no_dev) = resolve_flag_pair(
-            dev,
-            no_dev,
-            "dev",
-            "no-dev",
-            Some(environment.dev),
-            Some(environment.no_dev),
-        );
         let (editable, no_editable) = resolve_flag_pair(
             editable,
             no_editable,
@@ -1929,18 +1912,7 @@ impl SyncSettings {
                 vec![],
                 flag(all_extras, no_all_extras, "all-extras")?.unwrap_or_default(),
             ),
-            groups: DependencyGroups::from_args(
-                DevMode::from_args(dev.into(), no_dev.into(), only_dev),
-                group,
-                if no_group.is_empty() {
-                    environment.no_group.clone().unwrap_or_default()
-                } else {
-                    no_group
-                },
-                no_default_groups,
-                only_group,
-                all_groups,
-            ),
+            groups: resolve_dependency_groups(dependency_groups, &environment),
             editable: EditableMode::from_args(
                 flag(editable.into(), no_editable.into(), "editable")?,
                 no_editable_package,
@@ -1972,6 +1944,33 @@ impl SyncSettings {
             malware_settings,
         })
     }
+}
+
+/// Apply environment defaults after resolving the command-line group flags.
+fn resolve_dependency_groups(
+    args: ConflictCheckedDependencyGroupsArgs,
+    environment: &EnvironmentOptions,
+) -> DependencyGroups {
+    let (dev, no_dev) = resolve_flag_pair(
+        args.dev,
+        args.no_dev,
+        "dev",
+        "no-dev",
+        Some(environment.dev),
+        Some(environment.no_dev),
+    );
+    DependencyGroups::from_args(
+        DevMode::from_args(dev.into(), no_dev.into(), args.only_dev),
+        args.group,
+        if args.no_group.is_empty() {
+            environment.no_group.clone().unwrap_or_default()
+        } else {
+            args.no_group
+        },
+        args.no_default_groups,
+        args.only_group,
+        args.all_groups,
+    )
 }
 
 /// The resolved settings to use for a `lock` invocation.

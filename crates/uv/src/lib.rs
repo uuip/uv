@@ -3000,39 +3000,25 @@ async fn run_project(
             // Initialize the cache.
             let cache = cache.init().await?.with_refresh(
                 args.refresh
-                    .combine(Refresh::from(args.settings.upgrade.clone())),
+                    .combine(Refresh::from(args.options.resolver.upgrade.clone())),
             );
 
-            Box::pin(commands::download(
+            let command = commands::Download {
                 project_dir,
-                args.lock_check,
-                args.frozen,
-                args.extras,
-                args.groups,
-                args.output_dir,
-                args.python_platform,
-                args.platform,
-                args.machine,
-                args.glibc,
-                args.implementation,
-                args.all_packages,
-                args.package,
-                args.python,
-                args.install_mirrors,
-                globals.python_preference,
-                globals.python_arch,
-                globals.python_downloads,
-                args.settings,
-                client_builder.subcommand(vec!["download".to_owned()]),
-                globals.concurrency,
+                options: args.options,
+                allow_preview_downgrade,
+                python_preference: globals.python_preference,
+                python_arch: globals.python_arch,
+                python_downloads: globals.python_downloads,
+                client_builder: client_builder.subcommand(vec!["download".to_owned()]),
+                concurrency: globals.concurrency,
                 config_discovery,
-                &cache,
+                cache: &cache,
                 workspace_cache,
                 printer,
-                globals.preview,
-                allow_preview_downgrade,
-            ))
-            .await
+                preview: globals.preview,
+            };
+            Box::pin(command.run()).await
         }
     }
 }

@@ -42,7 +42,6 @@ uv-install-wheel = { workspace = true }
 uv-installer = { workspace = true }
 uv-lock = { workspace = true }
 uv-extract = { workspace = true }
-uv-platform-tags = { workspace = true }
 uv-lock-operations = { workspace = true }
 uv-normalize = { workspace = true }
 uv-pep440 = { workspace = true }

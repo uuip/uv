@@ -1171,6 +1171,188 @@ fn download_refresh_disabled_preview_lock() -> Result<()> {
     Ok(())
 }
 
+/// A single-project lock omits the member list. Only the implicit root is selectable.
+#[test]
+fn download_frozen_rejects_non_member() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok==1.0.0"]
+        "#,
+    )?;
+    let links = context.workspace_root.join("test/links");
+    context
+        .lock()
+        .arg("--offline")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(&links)
+        .assert()
+        .success();
+    let lock_before = context.read_bytes("uv.lock");
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline")
+        .arg("--package").arg("ok").arg("-o").arg("invalid"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Package `ok` not found in lockfile workspace
+    ");
+    assert!(!context.temp_dir.child("invalid").exists());
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline")
+        .arg("--package").arg("project").arg("-o").arg("valid"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Downloaded 1 artifact (0 already existed) to valid
+    ");
+    assert_eq!(
+        context.read_bytes("valid/ok-1.0.0-py3-none-any.whl"),
+        fs_err::read(links.join("ok-1.0.0-py3-none-any.whl"))?
+    );
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    Ok(())
+}
+
+/// The manifest was relaxed after locking. The existing environment satisfies only the manifest.
+#[test]
+fn download_legacy_lock_selects_compatible_python() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12", "3.13"]);
+    let filename = "ok-1.0.0-py3-none-any.whl";
+    let wheel = fs_err::read(context.workspace_root.join("test/links").join(filename))?;
+    context
+        .temp_dir
+        .child("links")
+        .child(filename)
+        .write_binary(&wheel)?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok"]
+        "#,
+    )?;
+    context.temp_dir.child("uv.lock").write_str(
+        r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.13"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [{ name = "ok" }]
+
+        [[package]]
+        name = "ok"
+        version = "1.0.0"
+        source = { registry = "links" }
+        wheels = [{ path = "ok-1.0.0-py3-none-any.whl" }]
+        "#,
+    )?;
+    context
+        .venv()
+        .arg("--python")
+        .arg("3.12")
+        .arg("--offline")
+        .assert()
+        .success();
+    let environment = context.read_bytes(".venv/pyvenv.cfg");
+    let lock_before = context.read_bytes("uv.lock");
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline").arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    Downloaded 1 artifact (0 already existed) to pkgs
+    ");
+    assert_eq!(context.read_bytes(format!("pkgs/{filename}")), wheel);
+    assert_eq!(context.read_bytes(".venv/pyvenv.cfg"), environment);
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    Ok(())
+}
+
+/// Git dependencies can contain wheels for another target. Their registry dependencies
+/// are still part of the wheelhouse, even when building from source is disabled.
+#[test]
+fn download_skips_git_sources_before_wheel_selection() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.13"]);
+    let filename = "ok-1.0.0-py3-none-any.whl";
+    let wheel = fs_err::read(context.workspace_root.join("test/links").join(filename))?;
+    context
+        .temp_dir
+        .child("links")
+        .child(filename)
+        .write_binary(&wheel)?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+        dependencies = ["library"]
+        [tool.uv.sources]
+        library = { git = "https://example.com/library.git" }
+        "#,
+    )?;
+    context.temp_dir.child("uv.lock").write_str(
+        r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.13"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [{ name = "library" }]
+
+        [[package]]
+        name = "library"
+        version = "1.0.0"
+        source = { git = "https://example.com/library.git#80229b0fe798771bae91ac295451c92af535c246" }
+        dependencies = [{ name = "ok" }, { name = "wheel-tag-test" }]
+
+        [[package]]
+        name = "wheel-tag-test"
+        version = "0.1.0"
+        source = { git = "https://example.com/library.git?path=wheel_tag_test-0.1.0-py3-none-win_amd64.whl#80229b0fe798771bae91ac295451c92af535c246" }
+        wheels = [{ filename = "wheel_tag_test-0.1.0-py3-none-win_amd64.whl", hash = "sha256:59b69570fcaf53d19e9f945fe0e48525da50f52c8f6c01a1b8436d1bcd936388" }]
+
+        [[package]]
+        name = "ok"
+        version = "1.0.0"
+        source = { registry = "links" }
+        wheels = [{ path = "ok-1.0.0-py3-none-any.whl" }]
+        "#,
+    )?;
+    let lock_before = context.read_bytes("uv.lock");
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("--offline")
+        .arg("--python-platform").arg("linux").arg("--no-build").arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
+    warning: Skipping git source `library` (not materialized into --output-dir)
+    warning: Skipping git source `wheel-tag-test` (not materialized into --output-dir)
+    Downloaded 1 artifact (0 already existed) to pkgs
+    ");
+    assert_eq!(context.read_bytes(format!("pkgs/{filename}")), wheel);
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        1
+    );
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    Ok(())
+}
+
 /// Revision 3 locks need group Python constraints from the available manifest.
 #[test]
 fn download_legacy_lock_group_python_requirement() -> Result<()> {
@@ -1491,6 +1673,72 @@ fn download_local_path_checks_locked_hashes() -> Result<()> {
     Ok(())
 }
 
+/// A second writer can publish the same filename while the HTTP request is in flight.
+#[tokio::test]
+async fn download_preserves_concurrent_artifact() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let server = MockServer::start().await;
+    let filename = "ok-1.0.0-py3-none-any.whl";
+    let wheel = fs_err::read(context.workspace_root.join("test/links").join(filename))?;
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let url = format!("{}/{filename}", server.uri());
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok"]
+        "#,
+    )?;
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "ok" }}]
+
+        [[package]]
+        name = "ok"
+        version = "1.0.0"
+        source = {{ registry = "https://pypi.org/simple" }}
+        wheels = [{{ url = "{url}", hash = "sha256:{hash}" }}]
+    "#})?;
+    let destination = context.temp_dir.join("pkgs").join(filename);
+    Mock::given(method("GET"))
+        .and(path(format!("/{filename}")))
+        .respond_with(move |_: &wiremock::Request| {
+            fs_err::write(&destination, b"first writer").expect("failed to publish artifact");
+            ResponseTemplate::new(200).set_body_bytes(wheel.clone())
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Downloaded 0 artifacts (1 already existed) to pkgs
+    ");
+    assert_eq!(
+        context.read_bytes(format!("pkgs/{filename}")),
+        b"first writer"
+    );
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        1
+    );
+    Ok(())
+}
+
 /// A truncated body must restart the raw download with a fresh file and hash state.
 #[test]
 fn download_retries_truncated_body() -> Result<()> {
@@ -1634,6 +1882,84 @@ fn download_body_retry_respects_request_retry_budget() -> Result<()> {
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: failed to read body of `http://[LOCALHOST]/ok-1.0.0-py3-none-any.whl`: error decoding response body
+    ");
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert_eq!(
+        fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
+        0
+    );
+    Ok(())
+}
+
+/// A body restart can exhaust the budget before the middleware sees a retriable status.
+#[test]
+fn download_request_retry_respects_body_retry_budget() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]).with_fast_http_retry();
+    let wheel = Bytes::from(fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/ok-1.0.0-py3-none-any.whl"),
+    )?);
+    let hash = hex::encode(Sha256::digest(&wheel));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (server, _guard) = super::network::streaming_server({
+        let requests = Arc::clone(&requests);
+        let wheel = wheel.clone();
+        move |request| {
+            assert_eq!(request.uri().path(), "/ok-1.0.0-py3-none-any.whl");
+            match requests.fetch_add(1, Ordering::Relaxed) {
+                0 => hyper::Response::builder()
+                    .header(http::header::CONTENT_LENGTH, wheel.len())
+                    .body(super::network::delayed_body(
+                        wheel.slice(..wheel.len() / 2),
+                        Duration::from_millis(50),
+                    )),
+                1 => hyper::Response::builder()
+                    .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                    .body(http_body_util::Empty::new().boxed()),
+                _ => hyper::Response::builder()
+                    .body(http_body_util::Full::new(wheel.clone()).boxed()),
+            }
+        }
+    });
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["ok @ {server}/ok-1.0.0-py3-none-any.whl"]
+    "#})?;
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&formatdoc! {r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [[package]]
+        name = "ok"
+        version = "1.0.0"
+        source = {{ url = "{server}/ok-1.0.0-py3-none-any.whl" }}
+        wheels = [{{ url = "{server}/ok-1.0.0-py3-none-any.whl", hash = "sha256:{hash}" }}]
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = {{ virtual = "." }}
+        dependencies = [{{ name = "ok" }}]
+    "#})?;
+    let lock_before = context.read_bytes("uv.lock");
+
+    uv_snapshot!(context.filters(), context.download().arg("--frozen").arg("-o").arg("pkgs"), @r"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    error: failed to fetch `http://[LOCALHOST]/ok-1.0.0-py3-none-any.whl`: HTTP 503 Service Unavailable
     ");
     assert_eq!(requests.load(Ordering::Relaxed), 2);
     assert_eq!(context.read_bytes("uv.lock"), lock_before);
@@ -2146,6 +2472,19 @@ async fn download_reports_starting_downloads() -> Result<()> {
         .mount(&server)
         .await;
 
+    let other_wheel = fs_err::read(
+        context
+            .workspace_root
+            .join("test/links/ok-1.0.0-py3-none-any.whl"),
+    )?;
+    let other_hash = hex::encode(Sha256::digest(&other_wheel));
+    let other_url = format!("{}/files/ok-1.0.0-py3-none-any.whl", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/files/ok-1.0.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(other_wheel))
+        .mount(&server)
+        .await;
+
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(&format!(
         r#"
@@ -2153,7 +2492,10 @@ async fn download_reports_starting_downloads() -> Result<()> {
         name = "project"
         version = "0.1.0"
         requires-python = ">=3.13"
-        dependencies = ["basic-package @ {wheel_url}#sha256={wheel_sha}"]
+        dependencies = [
+            "basic-package @ {wheel_url}#sha256={wheel_sha}",
+            "ok @ {other_url}#sha256={other_hash}",
+        ]
         "#,
     ))?;
 
@@ -2165,6 +2507,7 @@ async fn download_reports_starting_downloads() -> Result<()> {
         filters,
         context
             .download()
+            .env(EnvVars::UV_CONCURRENT_DOWNLOADS, "1")
             .env_remove(EnvVars::UV_INTERNAL__TEST_NO_CLI_PROGRESS)
             .arg("-o")
             .arg(out.path()),
@@ -2172,9 +2515,9 @@ async fn download_reports_starting_downloads() -> Result<()> {
         exit_code: 0 (success)
         ----- stderr -----
         Using CPython 3.13.[X] interpreter at: [PYTHON-3.13]
-        Resolved 2 packages in [TIME]
+        Resolved 3 packages in [TIME]
         Starting downloads...
-        Downloaded 1 artifact (0 already existed) to [TEMP_DIR]/pkgs
+        Downloaded 2 artifacts (0 already existed) to [TEMP_DIR]/pkgs
         "
     );
 
@@ -2441,6 +2784,7 @@ fn download_locked_fails_on_mismatch() -> Result<()> {
 
     // Generate the initial lockfile.
     context.lock().assert().success();
+    let lock_before = context.read_bytes("uv.lock");
 
     // Mutate the requirements.
     pyproject.write_str(
@@ -2458,15 +2802,19 @@ fn download_locked_fails_on_mismatch() -> Result<()> {
         context
             .download()
             .arg("--locked")
+            .arg("--quiet")
             .arg("-o").arg(context.temp_dir.child("out").path()),
         @r"
         exit_code: 1 (failure)
         ----- stderr -----
-        Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
-        Resolved 2 packages in [TIME]
-        The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+        error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+          cause: Requirements for `project==0.1.0` changed from `iniconfig==2` to `iniconfig==1.1.1`
+
+        hint: To update the lockfile, run `uv lock`.
         "
     );
+    assert_eq!(context.read_bytes("uv.lock"), lock_before);
+    assert!(!context.temp_dir.child("out").exists());
     Ok(())
 }
 
@@ -3627,7 +3975,10 @@ async fn download_proxy_locked_rejects_index_changes() -> Result<()> {
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Resolved 2 packages in [TIME]
-    The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+    error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: The index for locked package `basic-package==0.1.0` is no longer configured: <http://[LOCALHOST]/simple/>
+
+    hint: To update the lockfile, run `uv lock`.
     ");
     assert_eq!(context.read_bytes("uv.lock"), lock_before);
     assert!(!context.temp_dir.child("locked").exists());

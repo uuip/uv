@@ -145,16 +145,20 @@ impl FrozenWorkspace {
 
     /// Validate the selected packages against the workspace recorded in the lockfile.
     pub fn validate_packages(&self, names: &[PackageName]) -> Result<()> {
-        for name in names {
-            if !(self.lock.members().contains(name)
-                || self.lock.members().is_empty()
-                    && self.lock.root().is_some_and(|root| root.name() == name))
-            {
-                bail!("Package `{name}` not found in lockfile workspace");
-            }
-        }
-        Ok(())
+        validate_locked_packages(&self.lock, names)
     }
+}
+
+/// A single-project lock may omit its member list and identify the root by its source.
+pub fn validate_locked_packages(lock: &Lock, names: &[PackageName]) -> Result<()> {
+    for name in names {
+        if !(lock.members().contains(name)
+            || lock.members().is_empty() && lock.root().is_some_and(|root| root.name() == name))
+        {
+            bail!("Package `{name}` not found in lockfile workspace");
+        }
+    }
+    Ok(())
 }
 
 /// Resolve symlinks for member comparisons, allowing missing directories in frozen workspaces.

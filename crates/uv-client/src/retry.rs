@@ -6,7 +6,7 @@ use http::status::StatusCode;
 use http::{Extensions, Method};
 use itertools::Itertools;
 use reqwest::{Request, Response};
-use reqwest_middleware::{Middleware, Next};
+use reqwest_middleware::{ClientWithMiddleware, Middleware, Next};
 use reqwest_retry::policies::ExponentialBackoff;
 use reqwest_retry::{
     RetryPolicy, RetryTransientMiddleware, Retryable, RetryableStrategy, default_on_request_error,
@@ -18,6 +18,10 @@ use tracing::{debug, trace};
 use uv_redacted::SafeUrl;
 
 use crate::{RequestBuilder, WrappedReqwestError};
+
+/// Retries still available to a single middleware invocation.
+#[derive(Clone, Copy)]
+struct RemainingRetries(u32);
 
 /// Passes the request method to the retry strategy.
 pub(crate) struct UvRetryMiddleware(pub(crate) ExponentialBackoff);
@@ -33,7 +37,15 @@ impl Middleware for UvRetryMiddleware {
         // RetryableStrategy::handle receives only the result, so carry this request's method
         // into the strategy that classifies its errors.
         let strategy = UvRetryableStrategy(request.method().clone());
-        RetryTransientMiddleware::new_with_policy_and_strategy(self.0, strategy)
+        let mut policy = self.0;
+        if let Some(&RemainingRetries(remaining)) = extensions.get() {
+            policy.max_n_retries = Some(
+                policy
+                    .max_n_retries
+                    .map_or(remaining, |max| max.min(remaining)),
+            );
+        }
+        RetryTransientMiddleware::new_with_policy_and_strategy(policy, strategy)
             .handle(request, extensions, next)
             .await
     }
@@ -110,12 +122,27 @@ impl RetryState {
         self.start_time.elapsed()
     }
 
-    /// Send a request and count any retries performed by the middleware.
+    /// Share the retry budget across response bodies and each request in a redirect chain.
     pub async fn send(
         &mut self,
         request: RequestBuilder<'_>,
     ) -> reqwest_middleware::Result<Response> {
-        let result = request.send().await;
+        request.send_with_retry_state(self).await
+    }
+
+    pub(crate) async fn execute(
+        &mut self,
+        client: &ClientWithMiddleware,
+        request: Request,
+    ) -> reqwest_middleware::Result<Response> {
+        // The middleware starts its counter at zero for each request.
+        let mut extensions = Extensions::new();
+        if let Some(max) = self.retry_policy.max_n_retries {
+            extensions.insert(RemainingRetries(max.saturating_sub(self.total_retries)));
+        }
+        let result = client
+            .execute_with_extensions(request, &mut extensions)
+            .await;
         self.record_request_retries(result.as_ref());
         result
     }

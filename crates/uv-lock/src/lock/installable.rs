@@ -21,6 +21,7 @@ use uv_pypi_types::{ConflictKind, ConflictSet, ResolverMarkerEnvironment};
 
 use uv_resolver_types::UniversalMarker;
 use uv_resolver_types::universal_marker::ActivatedConflictItems;
+use uv_warnings::warn_user_once;
 
 use crate::lock::{
     Dependency, DependencySelectionContext, HashedDist, LockErrorKind, Package, PackageIndex,
@@ -212,6 +213,15 @@ pub trait Installable<'lock> {
         install_options: &InstallOptions,
         marker_env: &ResolverMarkerEnvironment,
     ) -> Result<Node, LockError> {
+        // Exclude the selected Git source before checking build policy or wheel tags. Other
+        // forks of the same package can still provide downloadable registry distributions.
+        if install_options.skip_git() && package.git_sha().is_some() {
+            warn_user_once!(
+                "Skipping git source `{}` (not materialized into --output-dir)",
+                package.name()
+            );
+            return Ok(excluded_node(package));
+        }
         if install_options.include_package(
             package.as_install_target(),
             self.project_name(),

@@ -1,20 +1,25 @@
+use std::path::PathBuf;
+
 use uv_configuration::{
-    BuildIsolation, BuildOptions, CompileBytecodeRequest, ExcludeNewer, ForkStrategy,
-    HashCheckingMode, IndexStrategy, KeyringProviderType, NoBinary, NoBuild, NoSources, Prerelease,
-    PrereleaseMode, PrereleasePackage, Reinstall, ResolutionMode, Upgrade,
+    BuildIsolation, BuildOptions, CompileBytecodeRequest, DependencyGroups, ExcludeNewer,
+    ExtrasSpecification, ForkStrategy, HashCheckingMode, IndexStrategy, KeyringProviderType,
+    NoBinary, NoBuild, NoSources, PlatformSpec, Prerelease, PrereleaseMode, PrereleasePackage,
+    Reinstall, ResolutionMode, Upgrade,
 };
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations, PackageConfigSettings,
     SupportedVariantProperties,
 };
 use uv_install_wheel::LinkMode;
+use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_preview::PreviewFeature;
+use uv_python_types::ImplementationName;
 use uv_torch::{AmdGpuArchitecture, TorchMode};
 use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::ExtraBuildDependencies;
 
-use crate::{IndexSettingsError, ResolverInstallerOptions};
+use crate::{IndexSettingsError, PythonInstallMirrors, ResolverInstallerOptions};
 
 /// The CLI flag that requested a lock check.
 #[derive(Debug, Clone, Copy)]
@@ -141,6 +146,23 @@ pub struct InstallerSettingsRef<'a> {
     pub reinstall: &'a Reinstall,
     pub build_options: &'a BuildOptions,
     pub sources: NoSources,
+}
+
+/// The project, target and resolver settings for a dependency download.
+#[derive(Debug, Clone)]
+pub struct DownloadOptions {
+    pub lock_check: LockCheck,
+    pub frozen: Option<FrozenSource>,
+    pub extras: ExtrasSpecification,
+    pub groups: DependencyGroups,
+    pub output_dir: PathBuf,
+    pub platform: PlatformSpec,
+    pub implementation: Option<ImplementationName>,
+    pub all_packages: bool,
+    pub package: Vec<PackageName>,
+    pub python: Option<String>,
+    pub install_mirrors: PythonInstallMirrors,
+    pub resolver: ResolverSettings,
 }
 
 /// The resolved settings to use for an invocation of the uv CLI when resolving dependencies.

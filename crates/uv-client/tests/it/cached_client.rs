@@ -17,7 +17,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use uv_cache::{Cache, CacheEntry};
 use uv_client::{
     BaseClientBuilder, CacheControl, CachedClient, CachedClientError, Connectivity,
-    DataWithCachePolicy, ErrorKind, FlatIndexClient, RetryState,
+    DataWithCachePolicy, ErrorKind, FlatIndexClient, RedirectPolicy, RetryState,
 };
 use uv_distribution_types::IndexUrl;
 
@@ -639,6 +639,41 @@ async fn send_counts_middleware_retries(network_error: bool) -> Result<()> {
         assert!(retry_state.should_retry(&error, 0).is_some());
     }
     assert!(retry_state.should_retry(&error, 0).is_none());
+    server.verify().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_shares_retries_across_redirects() -> Result<()> {
+    let server = MockServer::start().await;
+    let attempts = AtomicUsize::new(0);
+    Mock::given(path("/start"))
+        .respond_with(move |_: &Request| {
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(302).insert_header("location", "/wheel")
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(path("/wheel"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = BaseClientBuilder::default()
+        .redirect(RedirectPolicy::RetriggerMiddleware)
+        .retries(1)
+        .no_retry_delay(true)
+        .build()?;
+    let url = format!("{}/start", server.uri()).parse()?;
+    let request = client.for_host(&url).get(url.clone());
+    let mut state = RetryState::start(client.retry_policy(), url);
+    let response = state.send(request).await?;
+    assert_eq!(response.status(), 503);
     server.verify().await;
     Ok(())
 }

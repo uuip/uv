@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 
 use tracing::debug;
 
@@ -13,8 +14,10 @@ pub struct InstallTarget<'a> {
     pub is_local: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct InstallOptions {
+    /// Only select distributions that can be downloaded without a Git checkout.
+    skip_git: bool,
     /// Omit the project itself from the resolution.
     no_install_project: bool,
     /// Include only the project itself in the resolution.
@@ -33,6 +36,26 @@ pub struct InstallOptions {
     only_install_package: Vec<PackageName>,
 }
 
+// The Git filter is internal to downloads. Do not expose it as an installation setting.
+impl fmt::Debug for InstallOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut options = f.debug_struct("InstallOptions");
+        if self.skip_git {
+            options.field("skip_git", &self.skip_git);
+        }
+        options
+            .field("no_install_project", &self.no_install_project)
+            .field("only_install_project", &self.only_install_project)
+            .field("no_install_workspace", &self.no_install_workspace)
+            .field("only_install_workspace", &self.only_install_workspace)
+            .field("no_install_local", &self.no_install_local)
+            .field("only_install_local", &self.only_install_local)
+            .field("no_install_package", &self.no_install_package)
+            .field("only_install_package", &self.only_install_package)
+            .finish()
+    }
+}
+
 impl InstallOptions {
     #[expect(clippy::fn_params_excessive_bools)]
     pub fn new(
@@ -46,6 +69,7 @@ impl InstallOptions {
         only_install_package: Vec<PackageName>,
     ) -> Self {
         Self {
+            skip_git: false,
             no_install_project,
             only_install_project,
             no_install_workspace,
@@ -55,6 +79,18 @@ impl InstallOptions {
             no_install_package,
             only_install_package,
         }
+    }
+
+    /// Git dependencies contribute edges to the download graph but no portable archive.
+    pub fn for_download() -> Self {
+        Self {
+            skip_git: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn skip_git(&self) -> bool {
+        self.skip_git
     }
 
     /// Returns `true` if a package passes the install filters.

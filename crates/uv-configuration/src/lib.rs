@@ -29,6 +29,7 @@ pub use normalized_requirements::*;
 pub use output_format::*;
 pub use overrides::*;
 pub use package_options::*;
+pub use platform_spec::{PlatformOs, PlatformSpec};
 pub use prerelease::*;
 pub use project_build_backend::*;
 pub use proxy_url::*;
@@ -39,12 +40,6 @@ pub use resolution_mode::*;
 pub use sources::*;
 pub use target_triple::*;
 pub use tool_run::*;
-
-mod platform_spec;
-
-#[cfg(feature = "clap")]
-pub use platform_spec::validate_python_platform;
-pub use platform_spec::{PlatformOs, parse_glibc, parse_machine, resolve_python_platform};
 pub use trusted_host::*;
 pub use trusted_publishing::*;
 pub use vcs::*;
@@ -81,6 +76,7 @@ mod normalized_requirements;
 mod output_format;
 mod overrides;
 mod package_options;
+mod platform_spec;
 mod prerelease;
 mod project_build_backend;
 mod proxy_url;

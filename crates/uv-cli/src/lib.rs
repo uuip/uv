@@ -996,9 +996,10 @@ pub enum ProjectCommand {
     /// Resolves `uv.lock` for the requested target platform and writes one selected wheel
     /// or source distribution per dependency into `--output-dir`.
     ///
-    /// Does not create or modify a virtual environment. The current project and
-    /// virtual workspace roots are silently omitted; other workspace members,
-    /// local path, editable, and git dependencies are skipped with a warning.
+    /// Does not create or modify the project virtual environment. Local wheels are included.
+    /// The current project (or the member selected by a single `--package`) and virtual
+    /// workspace members are omitted silently. Other local directories, source archives
+    /// specified by path, and Git dependencies are skipped with a warning.
     #[command(
         after_help = "\
 Example:
@@ -3719,12 +3720,10 @@ pub struct DownloadArgs {
     #[command(flatten)]
     pub refresh: RefreshArgs,
 
-    /// The Python interpreter used to derive markers and tags.
+    /// The Python interpreter used to resolve dependencies and determine target markers and wheel tags.
     ///
-    /// No virtual environment is created; the interpreter is used only to
-    /// determine target tags. If the requested interpreter is not installed
-    /// and `--python-downloads` is enabled (default), uv will fetch a managed
-    /// Python build automatically.
+    /// If the requested interpreter is unavailable, uv can download a managed Python build
+    /// automatically. Use `--no-python-downloads` to require a local interpreter.
     #[arg(
         long,
         short,

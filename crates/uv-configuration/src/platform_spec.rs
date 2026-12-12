@@ -46,7 +46,8 @@ impl fmt::Display for PlatformOs {
 }
 
 /// Parse a user-supplied `--machine` value into an [`Arch`].
-pub fn parse_machine(raw: &str) -> Result<Arch, String> {
+#[cfg(any(feature = "clap", test))]
+fn parse_machine(raw: &str) -> Result<Arch, String> {
     let lowered = raw.trim().to_ascii_lowercase();
     match lowered.as_str() {
         "amd64" | "x86-64" | "x64" => Ok(Arch::X86_64),
@@ -56,7 +57,8 @@ pub fn parse_machine(raw: &str) -> Result<Arch, String> {
 }
 
 /// Parse `MAJOR.MINOR` or `MAJOR_MINOR` into a glibc `(major, minor)` tuple.
-pub fn parse_glibc(raw: &str) -> Result<(u16, u16), String> {
+#[cfg(any(feature = "clap", test))]
+fn parse_glibc(raw: &str) -> Result<(u16, u16), String> {
     let trimmed = raw.trim();
     let parts: Vec<&str> = if trimmed.contains('.') {
         trimmed.split('.').collect()
@@ -81,129 +83,164 @@ pub fn parse_glibc(raw: &str) -> Result<(u16, u16), String> {
     Ok((major, minor))
 }
 
-/// Resolve convenience flags through the upstream target representation.
-///
-/// With no interpreter platform yet, validate what is known and defer targets
-/// that still need the interpreter's OS or architecture.
-pub fn resolve_python_platform(
-    explicit: Option<TargetTriple>,
-    platform: Option<PlatformOs>,
-    machine: Option<Arch>,
-    glibc: Option<(u16, u16)>,
-    native: Option<&Platform>,
-) -> Result<Option<TargetTriple>, String> {
-    if let Some(explicit) = explicit {
-        return Ok(Some(explicit));
-    }
-    if platform.is_none() && machine.is_none() && glibc.is_none() {
-        return Ok(None);
-    }
-
-    let os = if let Some(platform) = platform {
-        platform
-    } else if glibc.is_some() {
-        PlatformOs::Linux
-    } else {
-        let Some(native) = native else {
-            return Ok(None);
-        };
-        match native.os() {
-            Os::Manylinux { .. } | Os::Musllinux { .. } => PlatformOs::Linux,
-            Os::Windows => PlatformOs::Windows,
-            Os::Macos { .. } => PlatformOs::Macos,
-            Os::FreeBsd { .. }
-            | Os::NetBsd { .. }
-            | Os::OpenBsd { .. }
-            | Os::Dragonfly { .. }
-            | Os::Illumos { .. }
-            | Os::Haiku { .. }
-            | Os::Android { .. }
-            | Os::Ios { .. }
-            | Os::Pyodide { .. }
-            | Os::PyEmscripten { .. } => {
-                return Err(format!(
-                    "use --python-platform to override targets on {}",
-                    native.os()
-                ));
-            }
-        }
-    };
-    if glibc.is_some() && os != PlatformOs::Linux {
-        return Err("--glibc is only valid with --platform=linux".to_owned());
-    }
-
-    let Some(arch) = machine.or_else(|| native.map(Platform::arch)) else {
-        return Ok(None);
-    };
-    let parse =
-        |name: &str| TargetTriple::deserialize(StrDeserializer::<DeserializeError>::new(name));
-    let name = match os {
-        PlatformOs::Windows => format!("{arch}-pc-windows-msvc"),
-        PlatformOs::Macos => format!("{arch}-apple-darwin"),
-        PlatformOs::Linux
-            if platform.is_none()
-                && glibc.is_none()
-                && native.is_some_and(|native| matches!(native.os(), Os::Musllinux { .. })) =>
-        {
-            format!("{arch}-unknown-linux-musl")
-        }
-        PlatformOs::Linux if arch == Arch::Riscv64 => "riscv64-unknown-linux".to_owned(),
-        PlatformOs::Linux => {
-            format!(
-                "{}-unknown-linux-gnu",
-                arch.name().replace("ppc", "powerpc")
-            )
-        }
-    };
-    let target = parse(&name).map_err(|_| format!("unsupported target: {name}"))?;
-
-    if let Some((major, minor)) = glibc {
-        if let Os::Manylinux {
-            major: default_major,
-            minor: default_minor,
-        } = target.platform().os()
-            && (*default_major, *default_minor) == (major, minor)
-        {
-            return Ok(Some(target));
-        }
-        return parse(&format!("{arch}-manylinux_{major}_{minor}"))
-            .map(Some)
-            .map_err(|_| format!("unsupported manylinux target: {arch} + glibc {major}.{minor}"));
-    }
-    Ok(Some(target))
+/// A download target with defaults supplied by the selected interpreter.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlatformSpec {
+    pub python_platform: Option<TargetTriple>,
+    pub platform: Option<PlatformOs>,
+    pub machine: Option<Arch>,
+    pub glibc: Option<(u16, u16)>,
 }
 
-/// Validate convenience flags before interpreter discovery, resolving complete targets.
-#[cfg(feature = "clap")]
-pub fn validate_python_platform(
-    explicit: Option<TargetTriple>,
-    platform: Option<PlatformOs>,
-    machine: Option<Arch>,
-    glibc: Option<(u16, u16)>,
-) -> Result<Option<TargetTriple>, String> {
-    let target = resolve_python_platform(explicit, platform, machine, glibc, None)?;
-    if target.is_some() {
-        return Ok(target);
-    }
-    if platform.is_some() || machine.is_some() || glibc.is_some() {
-        let supported = TargetTriple::value_variants().iter().any(|target| {
-            resolve_python_platform(None, platform, machine, glibc, Some(&target.platform()))
-                .is_ok()
-        });
-        if !supported {
+impl PlatformSpec {
+    /// Validate complete targets before discovery and reject partial targets that no
+    /// supported interpreter platform could complete.
+    #[cfg(feature = "clap")]
+    pub fn from_args(
+        python_platform: Option<TargetTriple>,
+        platform: Option<&str>,
+        machine: Option<&str>,
+        glibc: Option<&str>,
+    ) -> Result<Self, String> {
+        // An explicit target takes precedence even if the convenience flags are invalid.
+        if python_platform.is_some() {
+            return Ok(Self {
+                python_platform,
+                ..Self::default()
+            });
+        }
+
+        let mut spec = Self {
+            python_platform: None,
+            platform: platform
+                .map(str::parse)
+                .transpose()
+                .map_err(|error| format!("invalid --platform: {error}"))?,
+            machine: machine
+                .map(parse_machine)
+                .transpose()
+                .map_err(|error| format!("invalid --machine: {error}"))?,
+            glibc: glibc
+                .map(parse_glibc)
+                .transpose()
+                .map_err(|error| format!("invalid --glibc: {error}"))?,
+        };
+        spec.python_platform = spec.resolve_with_defaults(None)?;
+        if spec.python_platform.is_none()
+            && (platform.is_some() || machine.is_some() || glibc.is_some())
+            && !TargetTriple::value_variants()
+                .iter()
+                .any(|target| spec.resolve(&target.platform()).is_ok())
+        {
             return Err(
                 "unsupported target combination for --platform, --machine and --glibc".to_owned(),
             );
         }
+        Ok(spec)
     }
 
-    Ok(None)
+    /// Return `None` to use the interpreter's native markers and wheel tags.
+    pub fn resolve(self, native: &Platform) -> Result<Option<TargetTriple>, String> {
+        self.resolve_with_defaults(Some(native))
+    }
+
+    fn resolve_with_defaults(
+        self,
+        native: Option<&Platform>,
+    ) -> Result<Option<TargetTriple>, String> {
+        let Self {
+            python_platform,
+            platform,
+            machine,
+            glibc,
+        } = self;
+        if python_platform.is_some() {
+            return Ok(python_platform);
+        }
+        if platform.is_none() && machine.is_none() && glibc.is_none() {
+            return Ok(None);
+        }
+
+        let os = if let Some(platform) = platform {
+            platform
+        } else if glibc.is_some() {
+            PlatformOs::Linux
+        } else {
+            let Some(native) = native else {
+                return Ok(None);
+            };
+            match native.os() {
+                Os::Manylinux { .. } | Os::Musllinux { .. } => PlatformOs::Linux,
+                Os::Windows => PlatformOs::Windows,
+                Os::Macos { .. } => PlatformOs::Macos,
+                Os::FreeBsd { .. }
+                | Os::NetBsd { .. }
+                | Os::OpenBsd { .. }
+                | Os::Dragonfly { .. }
+                | Os::Illumos { .. }
+                | Os::Haiku { .. }
+                | Os::Android { .. }
+                | Os::Ios { .. }
+                | Os::Pyodide { .. }
+                | Os::PyEmscripten { .. } => {
+                    return Err(format!(
+                        "use --python-platform to override targets on {}",
+                        native.os()
+                    ));
+                }
+            }
+        };
+        if glibc.is_some() && os != PlatformOs::Linux {
+            return Err("--glibc is only valid with --platform=linux".to_owned());
+        }
+
+        let Some(arch) = machine.or_else(|| native.map(Platform::arch)) else {
+            return Ok(None);
+        };
+        let parse =
+            |name: &str| TargetTriple::deserialize(StrDeserializer::<DeserializeError>::new(name));
+        let name = match os {
+            PlatformOs::Windows => format!("{arch}-pc-windows-msvc"),
+            PlatformOs::Macos => format!("{arch}-apple-darwin"),
+            PlatformOs::Linux
+                if platform.is_none()
+                    && glibc.is_none()
+                    && native.is_some_and(|native| matches!(native.os(), Os::Musllinux { .. })) =>
+            {
+                format!("{arch}-unknown-linux-musl")
+            }
+            PlatformOs::Linux if arch == Arch::Riscv64 => "riscv64-unknown-linux".to_owned(),
+            PlatformOs::Linux => {
+                format!(
+                    "{}-unknown-linux-gnu",
+                    arch.name().replace("ppc", "powerpc")
+                )
+            }
+        };
+        let target = parse(&name).map_err(|_| format!("unsupported target: {name}"))?;
+
+        if let Some((major, minor)) = glibc {
+            if let Os::Manylinux {
+                major: default_major,
+                minor: default_minor,
+            } = target.platform().os()
+                && (*default_major, *default_minor) == (major, minor)
+            {
+                return Ok(Some(target));
+            }
+            return parse(&format!("{arch}-manylinux_{major}_{minor}"))
+                .map(Some)
+                .map_err(|_| {
+                    format!("unsupported manylinux target: {arch} + glibc {major}.{minor}")
+                });
+        }
+        Ok(Some(target))
+    }
 }
 
 #[cfg(test)]
 mod target_tests {
-    use super::resolve_python_platform;
-    use super::{PlatformOs, TargetTriple};
+    use super::{PlatformOs, PlatformSpec, TargetTriple};
     use test_case::test_case;
     use uv_platform_tags::{Arch, Os, Platform};
 
@@ -222,13 +259,12 @@ mod target_tests {
             Arch::X86_64,
         );
         assert_eq!(
-            resolve_python_platform(
-                None,
-                Some(PlatformOs::Linux),
-                Some(arch),
-                None,
-                Some(&native)
-            )?,
+            PlatformSpec {
+                platform: Some(PlatformOs::Linux),
+                machine: Some(arch),
+                ..PlatformSpec::default()
+            }
+            .resolve(&native)?,
             Some(expected)
         );
         Ok(())
@@ -243,9 +279,23 @@ mod target_tests {
             },
             Arch::S390X,
         );
+        assert_eq!(PlatformSpec::default().resolve(&native)?, None);
+        Ok(())
+    }
+
+    /// Probing supported targets during validation must not select the first matching architecture.
+    #[cfg(feature = "clap")]
+    #[test]
+    fn partial_target_uses_interpreter_architecture() -> Result<(), String> {
+        let spec = PlatformSpec::from_args(None, Some("linux"), None, Some("2_17"))?;
+        assert_eq!(spec.python_platform, None);
         assert_eq!(
-            resolve_python_platform(None, None, None, None, Some(&native))?,
-            None
+            spec.resolve(&Platform::new(Os::Windows, Arch::Aarch64))?,
+            Some(TargetTriple::Aarch64Manylinux217)
+        );
+        assert_eq!(
+            spec.resolve(&Platform::new(Os::Windows, Arch::X86_64))?,
+            Some(TargetTriple::X8664Manylinux217)
         );
         Ok(())
     }
@@ -254,13 +304,13 @@ mod target_tests {
     fn explicit_target_takes_precedence() -> Result<(), String> {
         let native = Platform::new(Os::Windows, Arch::X86_64);
         assert_eq!(
-            resolve_python_platform(
-                Some(TargetTriple::Aarch64Manylinux228),
-                Some(PlatformOs::Windows),
-                Some(Arch::S390X),
-                Some((2, 99)),
-                Some(&native),
-            )?,
+            PlatformSpec {
+                python_platform: Some(TargetTriple::Aarch64Manylinux228),
+                platform: Some(PlatformOs::Windows),
+                machine: Some(Arch::S390X),
+                glibc: Some((2, 99))
+            }
+            .resolve(&native)?,
             Some(TargetTriple::Aarch64Manylinux228)
         );
         Ok(())
@@ -276,7 +326,11 @@ mod target_tests {
             Arch::Aarch64,
         );
         assert_eq!(
-            resolve_python_platform(None, None, None, Some((2, 17)), Some(&native))?,
+            PlatformSpec {
+                glibc: Some((2, 17)),
+                ..PlatformSpec::default()
+            }
+            .resolve(&native)?,
             Some(TargetTriple::Aarch64Manylinux217)
         );
         Ok(())
@@ -286,7 +340,11 @@ mod target_tests {
     fn standalone_machine_retains_musl() -> Result<(), String> {
         let native = Platform::new(Os::Musllinux { major: 1, minor: 2 }, Arch::X86_64);
         assert_eq!(
-            resolve_python_platform(None, None, Some(Arch::Aarch64), None, Some(&native))?,
+            PlatformSpec {
+                machine: Some(Arch::Aarch64),
+                ..PlatformSpec::default()
+            }
+            .resolve(&native)?,
             Some(TargetTriple::Aarch64UnknownLinuxMusl)
         );
         Ok(())
@@ -295,7 +353,11 @@ mod target_tests {
     #[test]
     fn standalone_riscv64_does_not_replace_musl_with_gnu() {
         let native = Platform::new(Os::Musllinux { major: 1, minor: 2 }, Arch::X86_64);
-        let result = resolve_python_platform(None, None, Some(Arch::Riscv64), None, Some(&native));
+        let result = PlatformSpec {
+            machine: Some(Arch::Riscv64),
+            ..PlatformSpec::default()
+        }
+        .resolve(&native);
         assert!(result.is_err());
     }
 
@@ -309,23 +371,22 @@ mod target_tests {
             Arch::X86_64,
         );
         assert_eq!(
-            resolve_python_platform(
-                None,
-                Some(PlatformOs::Linux),
-                Some(Arch::Aarch64),
-                Some((2, 28)),
-                Some(&native)
-            )?,
+            PlatformSpec {
+                platform: Some(PlatformOs::Linux),
+                machine: Some(Arch::Aarch64),
+                glibc: Some((2, 28)),
+                ..PlatformSpec::default()
+            }
+            .resolve(&native)?,
             Some(TargetTriple::Aarch64UnknownLinuxGnu)
         );
         assert_eq!(
-            resolve_python_platform(
-                None,
-                None,
-                Some(Arch::Riscv64),
-                Some((2, 39)),
-                Some(&native)
-            )?,
+            PlatformSpec {
+                machine: Some(Arch::Riscv64),
+                glibc: Some((2, 39)),
+                ..PlatformSpec::default()
+            }
+            .resolve(&native)?,
             Some(TargetTriple::Riscv64UnknownLinuxGnu)
         );
         Ok(())
@@ -335,23 +396,21 @@ mod target_tests {
     fn invalid_combinations_fail() {
         let native = Platform::new(Os::Windows, Arch::X86_64);
         assert!(
-            resolve_python_platform(
-                None,
-                Some(PlatformOs::Windows),
-                None,
-                Some((2, 28)),
-                Some(&native)
-            )
+            PlatformSpec {
+                platform: Some(PlatformOs::Windows),
+                glibc: Some((2, 28)),
+                ..PlatformSpec::default()
+            }
+            .resolve(&native)
             .is_err()
         );
         assert!(
-            resolve_python_platform(
-                None,
-                Some(PlatformOs::Linux),
-                None,
-                Some((2, 99)),
-                Some(&native)
-            )
+            PlatformSpec {
+                platform: Some(PlatformOs::Linux),
+                glibc: Some((2, 99)),
+                ..PlatformSpec::default()
+            }
+            .resolve(&native)
             .is_err()
         );
     }
@@ -366,7 +425,12 @@ mod target_tests {
     ) -> Result<(), String> {
         let native = Platform::new(Os::Windows, Arch::X86_64);
         assert_eq!(
-            resolve_python_platform(None, Some(os), Some(arch), None, Some(&native))?,
+            PlatformSpec {
+                platform: Some(os),
+                machine: Some(arch),
+                ..PlatformSpec::default()
+            }
+            .resolve(&native)?,
             Some(expected)
         );
         Ok(())

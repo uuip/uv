@@ -11,5 +11,5 @@ pub use discovery::DiscoveredProject;
 pub use error::{LockError, LockMismatchReason, LockValidationError, MissingLockfileSource};
 pub use lock::{LockMode, LockOperation, LockResult, LockfileDowngrade};
 pub use lock_target::LockTarget;
-pub use lockfile::FrozenWorkspace;
+pub use lockfile::{FrozenWorkspace, validate_locked_packages};
 pub use validated_lock::ValidatedLock;

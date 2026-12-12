@@ -34,7 +34,7 @@ fn write_mib(w: &mut dyn Write, bytes: u64) -> std::fmt::Result {
 /// which overflows any single-line template the moment a bar is appended, so the two-line
 /// layout is what keeps the display readable regardless of terminal width.
 #[derive(Debug)]
-pub(crate) struct DownloadProjectReporter {
+pub(super) struct DownloadProjectReporter {
     printer: Printer,
     /// `None` in environments that do not render concurrent progress bars well (e.g. Jupyter).
     multi: Option<DownloadMulti>,
@@ -50,11 +50,12 @@ struct DownloadMulti {
 struct DownloadBarState {
     bars: FxHashMap<usize, ProgressBar>,
     next_id: usize,
+    pending_responses: usize,
     starting: Option<ProgressBar>,
 }
 
 impl DownloadProjectReporter {
-    pub(crate) fn new(printer: Printer) -> Self {
+    pub(super) fn new(printer: Printer) -> Self {
         let multi_progress = MultiProgress::with_draw_target(printer.target());
 
         // Jupyter cannot redraw previous lines, so multi-bar rendering is disabled there.
@@ -71,8 +72,8 @@ impl DownloadProjectReporter {
         Self { printer, multi }
     }
 
-    /// Register a single artifact as soon as its download task begins.
-    pub(crate) fn on_download_start(&self) -> usize {
+    /// Register an attempt while it waits for the server, including any retry delay.
+    pub(super) fn on_download_start(&self) -> usize {
         let Some(multi) = self.multi.as_ref() else {
             return 0;
         };
@@ -80,9 +81,13 @@ impl DownloadProjectReporter {
         let mut state = multi.state.lock().unwrap();
         state.next_id += 1;
         let id = state.next_id;
+        state.pending_responses += 1;
 
         if state.starting.is_none() {
-            if multi.multi_progress.is_hidden() && !*HAS_UV_INTERNAL__TEST_NO_CLI_PROGRESS {
+            if id == 1
+                && multi.multi_progress.is_hidden()
+                && !*HAS_UV_INTERNAL__TEST_NO_CLI_PROGRESS
+            {
                 let _ = writeln!(self.printer.stderr(), "Starting downloads...");
             }
 
@@ -103,13 +108,19 @@ impl DownloadProjectReporter {
 
     /// Open a byte-level progress bar once the server responds. If the server omits
     /// `Content-Length`, use a spinner for that artifact.
-    pub(crate) fn on_download_response(&self, id: usize, name: String, size: Option<u64>) {
+    pub(super) fn on_download_response(&self, id: usize, name: String, size: Option<u64>) {
         let Some(multi) = self.multi.as_ref() else {
             return;
         };
 
-        if let Some(progress) = multi.state.lock().unwrap().starting.take() {
-            progress.finish_and_clear();
+        {
+            let mut state = multi.state.lock().unwrap();
+            state.pending_responses -= 1;
+            if state.pending_responses == 0
+                && let Some(progress) = state.starting.take()
+            {
+                progress.finish_and_clear();
+            }
         }
 
         let progress = multi
@@ -170,7 +181,7 @@ impl DownloadProjectReporter {
         multi.state.lock().unwrap().bars.insert(id, progress);
     }
 
-    pub(crate) fn on_download_progress(&self, id: usize, bytes: u64) {
+    pub(super) fn on_download_progress(&self, id: usize, bytes: u64) {
         let Some(multi) = self.multi.as_ref() else {
             return;
         };
@@ -183,7 +194,7 @@ impl DownloadProjectReporter {
     ///
     /// Called when an attempt completes or is discarded before retrying. Existing
     /// artifacts never open a byte bar.
-    pub(crate) fn on_download_complete(&self, id: usize) {
+    pub(super) fn on_download_complete(&self, id: usize) {
         let Some(multi) = self.multi.as_ref() else {
             return;
         };
@@ -196,10 +207,11 @@ impl DownloadProjectReporter {
     /// Drain any sub-bars still registered when the run finishes.
     ///
     /// Aborted tasks cannot close their own progress bars, so the command clears them here.
-    pub(crate) fn on_complete(&self) {
+    pub(super) fn on_complete(&self) {
         if let Some(multi) = self.multi.as_ref() {
             let (starting, orphans): (_, Vec<_>) = {
                 let mut state = multi.state.lock().unwrap();
+                state.pending_responses = 0;
                 (
                     state.starting.take(),
                     state.bars.drain().map(|(_, bar)| bar).collect(),
@@ -224,5 +236,32 @@ impl Drop for DownloadProjectReporter {
     /// ran on the success path).
     fn drop(&mut self) {
         self.on_complete();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_indicator_lasts_until_the_last_response() {
+        let printer = Printer::Quiet;
+        let reporter = DownloadProjectReporter {
+            printer,
+            multi: Some(DownloadMulti {
+                multi_progress: MultiProgress::with_draw_target(printer.target()),
+                state: Mutex::default(),
+            }),
+        };
+        let state = &reporter.multi.as_ref().expect("multi-bar reporter").state;
+        let slow = reporter.on_download_start();
+        let fast = reporter.on_download_start();
+        reporter.on_download_response(fast, "fast.whl".to_owned(), Some(1));
+        reporter.on_download_complete(fast);
+        assert!(state.lock().expect("bar state").starting.is_some());
+
+        reporter.on_download_response(slow, "slow.whl".to_owned(), None);
+        assert!(state.lock().expect("bar state").starting.is_none());
+        reporter.on_download_complete(slow);
     }
 }

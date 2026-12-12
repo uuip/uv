@@ -931,7 +931,7 @@ impl BaseClient {
     /// Executes a request, applying redirect policy.
     pub(crate) async fn execute(&self, req: Request) -> reqwest_middleware::Result<Response> {
         let client = self.for_host(&SafeUrl::from_url(req.url().clone()));
-        client.execute(req).await
+        client.execute(req, None).await
     }
 
     /// Returns `true` if the host is trusted to use the insecure client.
@@ -1035,11 +1035,29 @@ impl RedirectClientWithMiddleware {
     }
 
     /// Executes a request, applying the redirect policy.
-    async fn execute(&self, req: Request) -> reqwest_middleware::Result<Response> {
+    async fn execute(
+        &self,
+        req: Request,
+        retry_state: Option<&mut RetryState>,
+    ) -> reqwest_middleware::Result<Response> {
         match self.redirect_policy {
-            RedirectPolicy::BypassMiddleware => self.client.execute(req).await,
-            RedirectPolicy::RetriggerMiddleware => self.execute_with_redirect_handling(req).await,
-            RedirectPolicy::NoRedirect => self.client.execute(req).await,
+            RedirectPolicy::BypassMiddleware | RedirectPolicy::NoRedirect => {
+                self.send_request(req, retry_state).await
+            }
+            RedirectPolicy::RetriggerMiddleware => {
+                self.execute_with_redirect_handling(req, retry_state).await
+            }
+        }
+    }
+
+    async fn send_request(
+        &self,
+        request: Request,
+        retry_state: Option<&mut RetryState>,
+    ) -> reqwest_middleware::Result<Response> {
+        match retry_state {
+            Some(state) => state.execute(&self.client, request).await,
+            None => self.client.execute(request).await,
         }
     }
 
@@ -1055,6 +1073,7 @@ impl RedirectClientWithMiddleware {
     async fn execute_with_redirect_handling(
         &self,
         req: Request,
+        mut retry_state: Option<&mut RetryState>,
     ) -> reqwest_middleware::Result<Response> {
         let mut request = req;
         let mut redirects = 0;
@@ -1062,8 +1081,10 @@ impl RedirectClientWithMiddleware {
 
         loop {
             let result = self
-                .client
-                .execute(request.try_clone().expect("HTTP request must be cloneable"))
+                .send_request(
+                    request.try_clone().expect("HTTP request must be cloneable"),
+                    retry_state.as_deref_mut(),
+                )
                 .await;
             let Ok(response) = result else {
                 return result;
@@ -1307,7 +1328,14 @@ impl<'a> RequestBuilder<'a> {
     /// Constructs the Request and sends it to the target URL, returning a
     /// future Response.
     pub async fn send(self) -> reqwest_middleware::Result<Response> {
-        self.client.execute(self.build()?).await
+        self.client.execute(self.build()?, None).await
+    }
+
+    pub(crate) async fn send_with_retry_state(
+        self,
+        state: &mut RetryState,
+    ) -> reqwest_middleware::Result<Response> {
+        self.client.execute(self.build()?, Some(state)).await
     }
 
     pub fn raw_builder(&self) -> &reqwest_middleware::RequestBuilder {

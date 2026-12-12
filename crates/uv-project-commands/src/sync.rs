@@ -22,8 +22,7 @@ use uv_environment_operations::install_target::{InstallTarget, PackageSelection}
 use uv_environment_operations::malware::MalwareCheckContext;
 use uv_environment_operations::{
     EnvironmentError, EnvironmentUpdate, LinkErrorReporting, ProjectEnvironment,
-    ProjectEnvironmentTarget, ScriptEnvironment, detect_conflicts, sync_from_lock,
-    update_environment,
+    ProjectEnvironmentTarget, ScriptEnvironment, sync_from_lock, update_environment,
 };
 use uv_fs::{PortablePathBuf, Simplified};
 use uv_install_operations::loggers::DefaultInstallLogger;
@@ -48,7 +47,11 @@ use uv_settings::{
 };
 use uv_types::SourceTreeEditablePolicy;
 use uv_warnings::warn_user;
-use uv_workspace::{DiscoveryOptions, MemberDiscovery, VirtualProject, Workspace, WorkspaceCache};
+use uv_workspace::{VirtualProject, Workspace, WorkspaceCache};
+
+use crate::selection::{
+    discover_project, locked_default_groups, selected_project, validate_install_target,
+};
 
 /// Sync the project environment.
 pub async fn sync(
@@ -99,25 +102,9 @@ pub async fn sync(
         manifest_target = SyncManifest::Script(script);
         SyncTarget::Manifest(&manifest_target)
     } else {
-        let options = DiscoveryOptions {
-            members: if frozen.is_some() {
-                MemberDiscovery::Existing
-            } else {
-                MemberDiscovery::All
-            },
-            ..DiscoveryOptions::default()
-        };
-        let selected_package = if let [name] = package.as_slice()
-            && frozen.is_none()
-        {
-            Some(name)
-        } else {
-            None
-        };
-        match DiscoveredProject::discover(
+        match discover_project(
             project_dir,
-            &options,
-            selected_package,
+            &package,
             frozen,
             preview,
             cache,
@@ -137,7 +124,6 @@ pub async fn sync(
                 SyncTarget::Manifest(&manifest_target)
             }
             DiscoveredProject::Lockfile(workspace) => {
-                workspace.validate_packages(&package)?;
                 frozen_workspace = workspace;
                 let project_name = frozen_workspace.current_project(project_dir).cloned();
                 SyncTarget::Lockfile {
@@ -170,16 +156,13 @@ pub async fn sync(
         None
     };
 
-    let locked_default_groups = match (&frozen_lock, package.as_slice()) {
-        (Some(lock), [name]) => lock.member_default_groups(name),
-        _ => None,
-    };
-    let use_locked_python = locked_default_groups.is_some();
+    let locked_defaults = locked_default_groups(frozen_lock.as_ref(), &package);
+    let use_locked_python = locked_defaults.is_some();
 
     // Determine the groups and extras to include.
     let groups = match &target {
         SyncTarget::Manifest(SyncManifest::Project(project)) => {
-            groups.with_defaults(match locked_default_groups {
+            groups.with_defaults(match locked_defaults {
                 Some(defaults) => defaults,
                 None => project.default_groups()?,
             })
@@ -192,11 +175,7 @@ pub async fn sync(
             project_name,
             ..
         } => {
-            let project = match package.as_slice() {
-                [name] => Some(name),
-                _ => project_name.as_ref(),
-            };
-            workspace.resolve_groups(&groups, project)?
+            workspace.resolve_groups(&groups, selected_project(&package, project_name.as_ref()))?
         }
     };
     let extras = extras.with_defaults(DefaultExtras::default());
@@ -205,9 +184,7 @@ pub async fn sync(
     if let SyncTarget::Lockfile { workspace, .. } = &target {
         let install_target =
             identify_installation_target(&target, workspace.lock(), all_packages, &package);
-        install_target.validate_extras(&extras)?;
-        install_target.validate_groups(&groups)?;
-        detect_conflicts(&install_target, &extras, &groups)?;
+        validate_install_target(install_target, &extras, &groups)?;
     }
 
     // Discover or create the virtual environment.
