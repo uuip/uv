@@ -988,8 +988,8 @@ fn download_local_registry_checks_locked_hashes() -> Result<()> {
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: hash mismatch for `[WHEEL-URL]`:
-      expected sha256: 79f0b33e6ce1e09eaa1784c8eee275dfe84d215d9c65c652f07c18e85fdaac5f
-      actual   sha256: d121be3103007b41edf96f8262925f8c7d61894afe9a041843b631f69445bc57
+             expected sha256: 79f0b33e6ce1e09eaa1784c8eee275dfe84d215d9c65c652f07c18e85fdaac5f
+             actual   sha256: d121be3103007b41edf96f8262925f8c7d61894afe9a041843b631f69445bc57
     ");
     assert_eq!(
         fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
@@ -1168,6 +1168,49 @@ fn download_refresh_disabled_preview_lock() -> Result<()> {
             .contains("requires-preview-features")
     );
     assert_eq!(context.read_bytes("pkgs/ok-1.0.0-py3-none-any.whl"), wheel);
+    Ok(())
+}
+
+/// Upgrading refreshes the cache, but only an explicit full refresh can lower the lock revision.
+#[test]
+fn download_refresh_newer_revision() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.2.0"
+        requires-python = ">=3.12"
+    "#,
+    )?;
+    context.lock().arg("--offline").assert().success();
+    let current = context.read("uv.lock");
+    let mut lock = current.parse::<toml_edit::DocumentMut>()?;
+    lock["revision"] = toml_edit::value(999);
+    lock["package"][0]["version"] = toml_edit::value("0.1.0");
+    let locked = lock.to_string();
+    context.temp_dir.child("uv.lock").write_str(&locked)?;
+
+    uv_snapshot!(context.filters(), context.download().arg("--upgrade").arg("-o").arg("pkgs"), @r"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 1 package in [TIME]
+    error: The lockfile change would downgrade `uv.lock` from revision 999 to revision 5
+
+    hint: Update uv to a newer version, or run `uv lock --refresh` to allow the downgrade.
+    ");
+    assert_eq!(context.read("uv.lock"), locked);
+    assert!(!context.temp_dir.child("pkgs").exists());
+
+    uv_snapshot!(context.filters(), context.download().arg("--refresh").arg("-o").arg("pkgs"), @r"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Resolved 1 package in [TIME]
+    Downloaded 0 artifacts (0 already existed) to pkgs
+    ");
+    assert_eq!(context.read("uv.lock"), current);
     Ok(())
 }
 
@@ -1662,8 +1705,8 @@ fn download_local_path_checks_locked_hashes() -> Result<()> {
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: hash mismatch for `[WHEEL-URL]`:
-      expected sha256: 79f0b33e6ce1e09eaa1784c8eee275dfe84d215d9c65c652f07c18e85fdaac5f
-      actual   sha256: d121be3103007b41edf96f8262925f8c7d61894afe9a041843b631f69445bc57
+             expected sha256: 79f0b33e6ce1e09eaa1784c8eee275dfe84d215d9c65c652f07c18e85fdaac5f
+             actual   sha256: d121be3103007b41edf96f8262925f8c7d61894afe9a041843b631f69445bc57
     ");
     assert_eq!(
         fs_err::read_dir(context.temp_dir.child("pkgs").path())?.count(),
@@ -3554,8 +3597,8 @@ async fn download_proxy_hash_mismatch() -> Result<()> {
     ----- stderr -----
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: hash mismatch for `[PROXY]/files/basic_package-0.1.0-py3-none-any.whl`:
-      expected sha256: 7b6229db79b5800e4e98a351b5628c1c8a944533a2d428aeeaa7275a30d4ea82
-      actual   sha256: d121be3103007b41edf96f8262925f8c7d61894afe9a041843b631f69445bc57
+             expected sha256: 7b6229db79b5800e4e98a351b5628c1c8a944533a2d428aeeaa7275a30d4ea82
+             actual   sha256: d121be3103007b41edf96f8262925f8c7d61894afe9a041843b631f69445bc57
     ");
     assert_eq!(context.read_bytes("uv.lock"), lock_before);
     assert!(

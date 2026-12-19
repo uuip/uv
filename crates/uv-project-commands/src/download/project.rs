@@ -261,7 +261,7 @@ impl Download<'_> {
                 self.printer,
                 self.preview,
             )
-            .with_preview_downgrade(self.allow_preview_downgrade)
+            .with_lockfile_downgrade(self.lockfile_downgrade)
             .execute(LockTarget::from(workspace)),
         )
         .await

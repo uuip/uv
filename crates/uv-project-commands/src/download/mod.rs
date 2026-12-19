@@ -15,6 +15,7 @@ use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_command_support::{ExitStatus, Printer};
 use uv_configuration::Concurrency;
+use uv_lock_operations::LockfileDowngrade;
 use uv_preview::Preview;
 use uv_python_discovery::ConfigDiscovery;
 use uv_python_types::{PythonArchitecture, PythonDownloads, PythonPreference};
@@ -28,7 +29,7 @@ use self::materialize::materialize_artifacts;
 pub struct Download<'a> {
     pub project_dir: &'a Path,
     pub options: DownloadOptions,
-    pub allow_preview_downgrade: bool,
+    pub lockfile_downgrade: LockfileDowngrade,
     pub python_preference: PythonPreference,
     pub python_arch: Option<PythonArchitecture>,
     pub python_downloads: PythonDownloads,

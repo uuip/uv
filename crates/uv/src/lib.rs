@@ -2990,7 +2990,6 @@ async fn run_project(
             // Resolve the settings from the command-line arguments and workspace configuration.
             let args = settings::DownloadSettings::resolve(*args, filesystem, environment)?;
             show_settings!(args);
-            let allow_preview_downgrade = matches!(args.refresh, Refresh::All(_));
 
             // Check for conflicts between offline and refresh.
             globals
@@ -2998,6 +2997,7 @@ async fn run_project(
                 .check_refresh_conflict(&args.refresh)?;
 
             // Initialize the cache.
+            let lockfile_downgrade = LockfileDowngrade::from_refresh(&args.refresh);
             let cache = cache.init().await?.with_refresh(
                 args.refresh
                     .combine(Refresh::from(args.options.resolver.upgrade.clone())),
@@ -3006,7 +3006,7 @@ async fn run_project(
             let command = commands::Download {
                 project_dir,
                 options: args.options,
-                allow_preview_downgrade,
+                lockfile_downgrade,
                 python_preference: globals.python_preference,
                 python_arch: globals.python_arch,
                 python_downloads: globals.python_downloads,
